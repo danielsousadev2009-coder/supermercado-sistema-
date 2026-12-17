@@ -433,7 +433,49 @@ function ReportsPage() {
 }
 
 function Placeholder({ page }: { page: Page }) {
-  return <><div className="title-row"><div><span className="title-icon"><Package size={21}/></span><div><h1>{page}</h1><p>Módulo pronto para expansão</p></div></div></div><section className="panel placeholder"><Package size={44}/><h2>{page}</h2><p>Esta área está preparada para receber as próximas funcionalidades.</p></section></>
+  if (page === 'Ajuda') {
+    return (
+      <>
+        <div className="title-row"><div><span className="title-icon"><Users size={21}/></span><div><h1>Ajuda</h1><p>Suporte e atendimento</p></div></div></div>
+        <section className="panel support-panel">
+          <div className="support-icon"><Users size={38}/></div>
+          <h2>Precisa de ajuda?</h2>
+          <p>Entre em contato com o suporte pelo WhatsApp.</p>
+          <a className="support-button" href="https://wa.me/5599992137551" target="_blank" rel="noreferrer">
+            <Bell size={16}/> Entrar em contato: +55 99 99213-7551
+          </a>
+        </section>
+      </>
+    )
+  }
+
+  return (
+    <>
+      <div className="title-row"><div><span className="title-icon"><Settings size={21}/></span><div><h1>Configurações</h1><p>Configurações gerais da loja</p></div></div></div>
+      <div className="settings-grid">
+        <section className="panel settings-card">
+          <span className="settings-icon"><Settings size={22}/></span>
+          <div><h2>Dados da loja</h2><p>Nome, contato e endereço do estabelecimento.</p></div>
+          <button>Configurar</button>
+        </section>
+        <section className="panel settings-card">
+          <span className="settings-icon"><Users size={22}/></span>
+          <div><h2>Usuários e permissões</h2><p>Controle de administradores e operadores.</p></div>
+          <button>Configurar</button>
+        </section>
+        <section className="panel settings-card">
+          <span className="settings-icon"><Printer size={22}/></span>
+          <div><h2>Equipamentos</h2><p>Leitor, impressora e balança.</p></div>
+          <button onClick={() => {}}>Gerenciar</button>
+        </section>
+        <section className="panel settings-card">
+          <span className="settings-icon"><CreditCard size={22}/></span>
+          <div><h2>Pagamentos</h2><p>Dinheiro, cartão e Pix.</p></div>
+          <button>Configurar</button>
+        </section>
+      </div>
+    </>
+  )
 }
 
 function downloadTemplate() {
