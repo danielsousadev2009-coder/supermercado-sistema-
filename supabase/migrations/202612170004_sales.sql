@@ -76,10 +76,18 @@ declare
   v_item_total numeric(12,2);
 begin
   v_store_id := public.current_store_id();
-  if v_store_id is null then raise exception 'Estabelecimento não encontrado'; end;
-  if coalesce(jsonb_array_length(p_items), 0) = 0 then raise exception 'Carrinho vazio'; end;
-  if coalesce(jsonb_array_length(p_payments), 0) = 0 then raise exception 'Informe o pagamento'; end;
-  if p_discount < 0 then raise exception 'Desconto inválido'; end;
+  if v_store_id is null then
+    raise exception 'Estabelecimento não encontrado';
+  end if;
+  if coalesce(jsonb_array_length(p_items), 0) = 0 then
+    raise exception 'Carrinho vazio';
+  end if;
+  if coalesce(jsonb_array_length(p_payments), 0) = 0 then
+    raise exception 'Informe o pagamento';
+  end if;
+  if p_discount < 0 then
+    raise exception 'Desconto inválido';
+  end if;
 
   for v_item in select * from jsonb_array_elements(p_items)
   loop
@@ -90,10 +98,18 @@ begin
     where id = (v_item->>'product_id')::uuid
       and store_id = v_store_id
     for update;
-    if v_product.id is null then raise exception 'Produto não encontrado'; end;
-    if v_product.status <> 'active' then raise exception 'Produto inativo: %', v_product.name; end;
-    if v_quantity <= 0 then raise exception 'Quantidade inválida'; end;
-    if v_product.stock < v_quantity then raise exception 'Estoque insuficiente: %', v_product.name; end;
+    if v_product.id is null then
+      raise exception 'Produto não encontrado';
+    end if;
+    if v_product.status <> 'active' then
+      raise exception 'Produto inativo: %', v_product.name;
+    end if;
+    if v_quantity <= 0 then
+      raise exception 'Quantidade inválida';
+    end if;
+    if v_product.stock < v_quantity then
+      raise exception 'Estoque insuficiente: %', v_product.name;
+    end if;
     v_item_total := round(v_product.sale_price * v_quantity, 2);
     v_subtotal := v_subtotal + v_item_total;
   end loop;
@@ -101,12 +117,14 @@ begin
   v_total := greatest(v_subtotal - p_discount, 0);
   for v_payment in select * from jsonb_array_elements(p_payments)
   loop
-    if (v_payment->>'amount')::numeric < 0 then raise exception 'Pagamento inválido'; end;
+    if (v_payment->>'amount')::numeric < 0 then
+      raise exception 'Pagamento inválido';
+    end if;
     v_payment_total := v_payment_total + (v_payment->>'amount')::numeric;
   end loop;
   if round(v_payment_total, 2) <> round(v_total, 2) then
     raise exception 'Total recebido diferente do total da venda';
-  end;
+  end if;
 
   insert into public.sales(store_id, user_id, number, subtotal, discount, total)
   values (v_store_id, auth.uid(), to_char(now(), 'YYYYMMDD') || '-' || substr(gen_random_uuid()::text, 1, 8), v_subtotal, p_discount, v_total)
