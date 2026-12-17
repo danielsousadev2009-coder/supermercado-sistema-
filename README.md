@@ -20,6 +20,28 @@ A interface fica disponível em `http://localhost:5173`.
 
 Não coloque a Service Role Key no frontend.
 
+## Deploy na Vercel
+
+1. Importe o repositório GitHub na Vercel.
+2. Use o arquivo `vercel.json` já configurado.
+3. Defina `VITE_SUPABASE_URL` e `VITE_SUPABASE_ANON_KEY` nas variáveis do projeto.
+4. O diretório publicado é `apps/web/dist`.
+
+## Migrations Supabase
+
+Execute em ordem no SQL Editor:
+
+1. `supabase/migrations/202612170001_initial.sql`
+2. `supabase/migrations/202612170002_auth_bootstrap.sql`
+3. `supabase/migrations/202612170003_product_operations.sql`
+4. `supabase/migrations/202612170004_sales.sql`
+
+## Equipamentos
+
+Leitor, impressora e balança são preparados sem afirmar conexão física.
+São necessários modelos, drivers, portas COM/protocolo e testes na loja para concluir
+a integração real. Não configure a gaveta; este projeto não utiliza gaveta.
+
 ## Local Bridge
 
 ```bash

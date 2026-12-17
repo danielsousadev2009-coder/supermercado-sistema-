@@ -41,6 +41,7 @@ type Product = {
   brand_id: string | null
   categories?: { name: string } | null
   brands?: { name: string } | null
+  product_fiscal?: { ncm:string|null;cest:string|null;cfop:string|null;origin:string|null;tax_status:string|null } | null
 }
 
 function Logo() {
@@ -84,24 +85,34 @@ function Header() {
 function Dashboard() {
   const [activeCount, setActiveCount] = useState<number | null>(null)
   const [lowCount, setLowCount] = useState<number | null>(null)
+  const [salesTotal, setSalesTotal] = useState<number | null>(null)
+  const [ticket, setTicket] = useState<number | null>(null)
+  const [recentSales, setRecentSales] = useState<Array<{ number: string; total: number }>>([])
   useEffect(() => {
     if (!supabase) return
     void supabase.from('products').select('id', { count: 'exact', head: true }).eq('status', 'active').then(({ count }) => setActiveCount(count))
     void supabase.from('products').select('id', { count: 'exact', head: true }).eq('status', 'active').lt('stock', 10).then(({ count }) => setLowCount(count))
+    void supabase.from('sales').select('total').eq('status', 'completed').then(({ data }) => {
+      const rows = data || []
+      const total = rows.reduce((sum, row) => sum + Number(row.total), 0)
+      setSalesTotal(total)
+      setTicket(rows.length ? total / rows.length : 0)
+    })
+    void supabase.from('sales').select('number,total').eq('status', 'completed').order('created_at', { ascending: false }).limit(5).then(({ data }) => setRecentSales((data || []) as Array<{number:string;total:number}>))
   }, [])
   const cards = [
-    { title: 'Vendas Totais', value: 'Sem vendas registradas', change: 'Aguardando PDV', icon: TrendingUp, tone: 'green' },
+    { title: 'Vendas Totais', value: salesTotal === null ? 'Carregando...' : salesTotal.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }), change: 'Vendas concluídas', icon: TrendingUp, tone: 'green' },
     { title: 'Produtos Ativos', value: activeCount === null ? 'Carregando...' : String(activeCount), change: 'Catálogo', icon: Package, tone: 'blue' },
     { title: 'Estoque Baixo', value: lowCount === null ? 'Carregando...' : String(lowCount), change: 'Estoque crítico', icon: Package, tone: 'orange' },
-    { title: 'Ticket Médio', value: 'Sem dados', change: 'Aguardando vendas', icon: Users, tone: 'purple' },
+    { title: 'Ticket Médio', value: ticket === null ? 'Carregando...' : ticket.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }), change: 'Por venda', icon: Users, tone: 'purple' },
   ]
   return (
     <>
       <div className="title-row"><div><span className="title-icon"><BarChart3 size={21} /></span><div><h1>Dashboard</h1><p>Visão geral da sua loja</p></div></div><button className="period">▣&nbsp; Últimos 30 dias <ChevronDown size={13} /></button></div>
       <div className="metric-grid">{cards.map(({ title, value, change, icon: Icon, tone }) => <div className="metric-card" key={title}><div><span>{title}</span><strong>{value}</strong><small className={tone === 'orange' ? 'down' : 'up'}>{change.startsWith('-') ? '↓' : '↑'} {change}</small></div><div className={`metric-icon ${tone}`}><Icon size={22} /></div></div>)}</div>
       <div className="dashboard-grid">
-        <section className="panel chart-panel"><div className="panel-head"><h2>Vendas dos Últimos 7 Dias</h2><span>Sem dados</span></div><div className="chart empty-chart"><BarChart3 size={38}/><strong>Nenhuma venda registrada</strong><small>O gráfico será preenchido pelo módulo de PDV.</small></div></section>
-        <section className="panel best-panel"><div className="panel-head"><h2>Produtos Mais Vendidos</h2><span>Sem vendas</span></div><div className="table-empty">Nenhum produto vendido ainda.</div></section>
+        <section className="panel chart-panel"><div className="panel-head"><h2>Vendas dos Últimos 7 Dias</h2><span>{salesTotal === null ? 'Carregando' : salesTotal.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}</span></div><div className="chart empty-chart">{recentSales.length ? <><CreditCard size={38}/><strong>{recentSales.length} venda(s) recente(s)</strong><small>Valores atualizados pelo PDV.</small></> : <><BarChart3 size={38}/><strong>Nenhuma venda registrada</strong><small>O gráfico será preenchido pelo módulo de PDV.</small></>}</div></section>
+        <section className="panel best-panel"><div className="panel-head"><h2>Vendas Recentes</h2><span>Ver vendas</span></div>{recentSales.length ? <div className="best-list">{recentSales.map((sale, index) => <div key={sale.number}><b>{index + 1}</b><span className="product-thumb">🧾</span><strong>{sale.number}</strong><em>{Number(sale.total).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}</em></div>)}</div> : <div className="table-empty">Nenhuma venda encontrada.</div>}</section>
         <section className="panel status-panel"><h2>Status da Loja</h2><div className="status-main"><span><CircleCheck size={42} /></span><strong>Sistema operacional</strong><small>Supabase conectado.<br/>Equipamentos aguardando teste.</small></div><div className="status-update"><span><Settings size={17}/></span><div><strong>Configuração</strong><small>Usuário autenticado</small></div></div></section>
       </div>
     </>
@@ -122,6 +133,11 @@ function ProductModal({ product, close, onSaved }: { product: Product | null; cl
     minimum_stock: String(product?.minimum_stock ?? 0),
     is_weighed: product?.is_weighed || false,
     status: product?.status || 'active',
+    ncm: product?.product_fiscal?.ncm || '',
+    cest: product?.product_fiscal?.cest || '',
+    cfop: product?.product_fiscal?.cfop || '',
+    origin: product?.product_fiscal?.origin || '',
+    tax_status: product?.product_fiscal?.tax_status || '',
   })
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -167,9 +183,18 @@ function ProductModal({ product, close, onSaved }: { product: Product | null; cl
       : await supabase.from('products').insert({ ...payload, stock: 0 }).select('id').single()
     if (result.error) setError(result.error.message)
     else {
+      const savedProductId = result.data.id
+      await supabase.from('product_fiscal').upsert({
+        product_id: savedProductId,
+        ncm: form.ncm.trim() || null,
+        cest: form.cest.trim() || null,
+        cfop: form.cfop.trim() || null,
+        origin: form.origin.trim() || null,
+        tax_status: form.tax_status.trim() || null,
+      }, { onConflict: 'product_id' })
       if (!product && Number(form.stock) !== 0) {
         await supabase.rpc('adjust_product_stock', {
-          p_product_id: result.data.id,
+          p_product_id: savedProductId,
           p_quantity: Number(form.stock),
           p_reason: 'Estoque inicial',
         })
@@ -199,6 +224,11 @@ function ProductModal({ product, close, onSaved }: { product: Product | null; cl
             <label>Status<select value={form.status} onChange={e => setForm({...form, status:e.target.value as 'active'|'inactive'})}><option value="active">Ativo</option><option value="inactive">Inativo</option></select></label>
             <label className="check-label wide"><input type="checkbox" checked={form.is_weighed} onChange={e => setForm({...form, is_weighed:e.target.checked})}/> Produto vendido por peso</label>
             <label className="wide">Descrição<textarea value={form.description} onChange={e => setForm({...form, description:e.target.value})}/></label>
+            <label>NCM<input value={form.ncm} onChange={e => setForm({...form,ncm:e.target.value})}/></label>
+            <label>CEST<input value={form.cest} onChange={e => setForm({...form,cest:e.target.value})}/></label>
+            <label>CFOP<input value={form.cfop} onChange={e => setForm({...form,cfop:e.target.value})}/></label>
+            <label>Origem<input value={form.origin} onChange={e => setForm({...form,origin:e.target.value})}/></label>
+            <label className="wide">Situação tributária<input value={form.tax_status} onChange={e => setForm({...form,tax_status:e.target.value})}/></label>
           </div>
           {error && <div className="auth-message">{error}</div>}
           <button className="auth-submit" disabled={saving}>{saving ? 'Salvando...' : 'Salvar produto'}</button>
@@ -221,7 +251,7 @@ function Products({ openImport }: { openImport: () => void }) {
     setError('')
     const { data, error: requestError } = await supabase
       .from('products')
-      .select('*,categories(name),brands(name)')
+      .select('*,categories(name),brands(name),product_fiscal(ncm,cest,cfop,origin,tax_status)')
       .order('name')
     if (requestError) setError(requestError.message)
     setProducts((data || []) as Product[])
@@ -261,13 +291,145 @@ function Products({ openImport }: { openImport: () => void }) {
 }
 
 function Equipment() {
+  const [bridgeStatus, setBridgeStatus] = useState<'online'|'offline'|'checking'>('checking')
+  useEffect(() => {
+    void fetch('http://127.0.0.1:8847/health').then(response => response.ok ? response.json() : Promise.reject()).then(() => setBridgeStatus('online')).catch(() => setBridgeStatus('offline'))
+  }, [])
   const equipment = [
-    { name: 'Local Bridge', detail: 'Não confirmado', status: 'Local: 127.0.0.1:8847', icon: Monitor, action: 'Verificar' },
+    { name: 'Local Bridge', detail: bridgeStatus === 'online' ? 'Online' : bridgeStatus === 'offline' ? 'Offline' : 'Verificando', status: 'Local: 127.0.0.1:8847', icon: Monitor, action: 'Verificar' },
     { name: 'Leitor de Código', detail: 'Não confirmado', status: 'Detecção USB', icon: ScanLine, action: 'Testar' },
     { name: 'Impressora Térmica', detail: 'Não confirmado', status: 'Detecção USB', icon: Printer, action: 'Testar' },
     { name: 'Balança Comercial', detail: 'Não confirmado', status: 'Detecção de porta serial', icon: Scale, action: 'Testar' },
   ]
   return <><div className="title-row"><div><span className="title-icon"><Printer size={21}/></span><div><h1>Equipamentos</h1><p>Status dos dispositivos da loja</p></div></div></div><div className="equipment-list">{equipment.map(({name,detail,status,icon:Icon,action})=> <section className="panel equipment-card" key={name}><span className="equipment-icon"><Icon size={25}/></span><div><strong>{name}</strong><small>{status}</small></div><span className="equipment-status"><CircleCheck size={16}/> {detail}</span><button>{action}</button></section>)}</div></>
+}
+
+type CartItem = Product & { quantity: number }
+
+function PDV() {
+  const [query, setQuery] = useState('')
+  const [products, setProducts] = useState<Product[]>([])
+  const [cart, setCart] = useState<CartItem[]>([])
+  const [payment, setPayment] = useState<'cash'|'debit'|'credit'|'pix'>('cash')
+  const [discount, setDiscount] = useState('0')
+  const [received, setReceived] = useState('')
+  const [message, setMessage] = useState('')
+  const [processing, setProcessing] = useState(false)
+  const [lastSaleId, setLastSaleId] = useState('')
+
+  useEffect(() => {
+    if (!supabase) return
+    void supabase.from('products').select('*,categories(name),brands(name)').eq('status', 'active').order('name').then(({ data }) => setProducts((data || []) as Product[]))
+  }, [])
+
+  const filtered = useMemo(() => products.filter(product =>
+    product.name.toLowerCase().includes(query.toLowerCase()) ||
+    (product.barcode || '').includes(query)
+  ), [products, query])
+  const subtotal = cart.reduce((sum, item) => sum + Number(item.sale_price) * item.quantity, 0)
+  const total = Math.max(subtotal - Number(discount || 0), 0)
+  const change = payment === 'cash' ? Math.max(Number(received || 0) - total, 0) : 0
+
+  function addProduct(product: Product) {
+    setCart(current => {
+      const existing = current.find(item => item.id === product.id)
+      if (existing) return current.map(item => item.id === product.id ? { ...item, quantity: item.quantity + (item.is_weighed ? 1 : 1) } : item)
+      return [...current, { ...product, quantity: product.is_weighed ? 0.850 : 1 }]
+    })
+  }
+
+  function setQuantity(productId: string, quantity: number) {
+    setCart(current => current.map(item => item.id === productId ? { ...item, quantity: Math.max(quantity, 0) } : item).filter(item => item.quantity > 0))
+  }
+
+  async function finalize() {
+    if (!supabase || cart.length === 0) return
+    const paymentAmount = payment === 'cash' && received ? Number(received) : total
+    if (paymentAmount < total) {
+      setMessage('Valor recebido insuficiente.')
+      return
+    }
+    setProcessing(true)
+    setMessage('')
+    const { data, error } = await supabase.rpc('finalize_sale', {
+      p_items: cart.map(item => ({ product_id: item.id, quantity: item.quantity })),
+      p_payments: [{ method: payment, amount: total }],
+      p_discount: Number(discount || 0),
+    })
+    if (error) setMessage(error.message)
+    else {
+      setLastSaleId(String(data))
+      setMessage(`Venda finalizada: ${total.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}`)
+      setCart([])
+      setReceived('')
+      setDiscount('0')
+    }
+    setProcessing(false)
+  }
+
+  function printReceipt() {
+    if (!lastSaleId) return
+    const lines = [
+      'SUPERMARKET',
+      `Venda: ${lastSaleId.slice(0, 8).toUpperCase()}`,
+      ...cart.map(item => `${item.quantity} x ${item.name} - ${(item.sale_price * item.quantity).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}`),
+      `TOTAL: ${total.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}`,
+    ]
+    const win = window.open('', '_blank', 'width=420,height=600')
+    if (!win) return
+    win.document.write(`<html><head><title>Comprovante</title></head><body style="font-family:monospace;padding:20px">${lines.map(line => `<div>${line}</div>`).join('')}</body></html>`)
+    win.document.close()
+  }
+
+  return (
+    <><div className="title-row"><div><span className="title-icon"><CreditCard size={21}/></span><div><h1>PDV - Caixa 1</h1><p>Registro de vendas</p></div></div><span className="online"><i/> Caixa aberto</span></div>
+    <div className="pdv-grid">
+      <section className="panel pdv-products"><div className="pdv-search"><Search size={16}/><input autoFocus value={query} onChange={e => setQuery(e.target.value)} placeholder="Buscar produto ou código de barras..." /></div><div className="pdv-product-list">{filtered.map(product => <button key={product.id} onClick={() => addProduct(product)}><span className="pdv-thumb">{product.is_weighed ? '⚖️' : '📦'}</span><span><strong>{product.name}</strong><small>{product.barcode || 'Sem código'} • Estoque {Number(product.stock).toLocaleString('pt-BR')}</small></span><b>{Number(product.sale_price).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}{product.is_weighed ? '/kg' : ''}</b></button>)}</div></section>
+      <section className="panel pdv-cart"><h2>Itens da venda</h2><div className="cart-list">{cart.length === 0 ? <div className="table-empty">Carrinho vazio</div> : cart.map(item => <div className="cart-row" key={item.id}><div><strong>{item.name}</strong><small>{Number(item.sale_price).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</small></div><input type="number" min={item.is_weighed ? '0.001' : '1'} step={item.is_weighed ? '0.001' : '1'} value={item.quantity} onChange={e => setQuantity(item.id, Number(e.target.value))}/><b>{(item.sale_price * item.quantity).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</b><button onClick={() => setCart(current => current.filter(product => product.id !== item.id))}><Trash2 size={14}/></button></div>)}</div>
+      <div className="cart-totals"><label>Desconto<input type="number" min="0" step="0.01" value={discount} onChange={e => setDiscount(e.target.value)}/></label><div><span>Subtotal</span><b>{subtotal.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</b></div><div className="total-row"><span>Total</span><strong>{total.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</strong></div></div>
+      <div className="payment-options">{(['cash','debit','credit','pix'] as const).map(method => <button key={method} className={payment === method ? 'active' : ''} onClick={() => setPayment(method)}>{method === 'cash' ? 'Dinheiro' : method === 'debit' ? 'Débito' : method === 'credit' ? 'Crédito' : 'Pix'}</button>)}</div>
+      {payment === 'cash' && <label className="cash-input">Valor recebido<input type="number" min="0" step="0.01" value={received} onChange={e => setReceived(e.target.value)}/><span>Troco: {change.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</span></label>}
+      {message && <div className="auth-message">{message}</div>}<button className="checkout-button" disabled={processing || cart.length === 0} onClick={()=>void finalize()}>{processing ? 'Finalizando...' : 'Finalizar venda'}</button>{lastSaleId && <button className="receipt-button" onClick={printReceipt}><Printer size={14}/> Comprovante</button>}</section>
+    </div></>
+  )
+}
+
+function StockPage() {
+  const [products, setProducts] = useState<Product[]>([])
+  const [loading, setLoading] = useState(true)
+  useEffect(() => {
+    if (!supabase) return
+    void supabase.from('products').select('*,categories(name)').order('name').then(({ data }) => {
+      setProducts((data || []) as Product[])
+      setLoading(false)
+    })
+  }, [])
+  return <><div className="title-row"><div><span className="title-icon"><Warehouse size={21}/></span><div><h1>Estoque</h1><p>Posição atual dos produtos</p></div></div></div><section className="panel report-panel"><table><thead><tr><th>Produto</th><th>Categoria</th><th>Estoque</th><th>Mínimo</th><th>Situação</th></tr></thead><tbody>{loading ? <tr><td colSpan={5}>Carregando...</td></tr> : products.map(product => <tr key={product.id}><td>{product.name}</td><td>{product.categories?.name || '-'}</td><td>{Number(product.stock).toLocaleString('pt-BR')}</td><td>{Number(product.minimum_stock).toLocaleString('pt-BR')}</td><td><span className={`status ${Number(product.stock) <= Number(product.minimum_stock) ? 'low' : 'active'}`}>{Number(product.stock) <= Number(product.minimum_stock) ? 'Baixo' : 'Normal'}</span></td></tr>)}</tbody></table>{!loading && products.length === 0 && <div className="table-empty">Nenhum produto cadastrado.</div>}</section></>
+}
+
+function ReportsPage() {
+  const [sales, setSales] = useState<Array<{id:string;number:string;total:number;created_at:string}>>([])
+  const [loading, setLoading] = useState(true)
+  useEffect(() => {
+    if (!supabase) return
+    void supabase.from('sales').select('id,number,total,created_at').eq('status','completed').order('created_at',{ascending:false}).then(({ data }) => {
+      setSales((data || []) as Array<{id:string;number:string;total:number;created_at:string}>)
+      setLoading(false)
+    })
+  }, [])
+  const total = sales.reduce((sum, sale) => sum + Number(sale.total), 0)
+  function exportSales() {
+    const header = 'numero,data,total\n'
+    const lines = sales.map(sale => `${sale.number},${sale.created_at},${sale.total}`).join('\n')
+    const blob = new Blob([header + lines], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'vendas.csv'
+    link.click()
+    URL.revokeObjectURL(url)
+  }
+  return <><div className="title-row"><div><span className="title-icon"><BarChart3 size={21}/></span><div><h1>Relatórios</h1><p>Vendas realizadas</p></div></div><button className="period" onClick={exportSales}><Download size={14}/> Exportar CSV</button></div><section className="panel report-panel"><div className="report-summary"><span>Total vendido</span><strong>{total.toLocaleString('pt-BR',{style:'currency',currency:'BRL'})}</strong><small>{sales.length} venda(s)</small></div><table><thead><tr><th>Venda</th><th>Data</th><th>Total</th></tr></thead><tbody>{loading ? <tr><td colSpan={3}>Carregando...</td></tr> : sales.map(sale => <tr key={sale.id}><td>{sale.number}</td><td>{new Date(sale.created_at).toLocaleString('pt-BR')}</td><td>{Number(sale.total).toLocaleString('pt-BR',{style:'currency',currency:'BRL'})}</td></tr>)}</tbody></table>{!loading && sales.length === 0 && <div className="table-empty">Nenhuma venda encontrada.</div>}</section></>
 }
 
 function Placeholder({ page }: { page: Page }) {
@@ -288,6 +450,7 @@ function ImportModal({ close }: { close: () => void }) {
   const [error, setError] = useState('')
   const [importing, setImporting] = useState(false)
   const [result, setResult] = useState('')
+  const [failedRows, setFailedRows] = useState<Array<{row:number;reason:string}>>([])
 
   async function readFile(file?: File) {
     if (!file) return
@@ -316,6 +479,7 @@ function ImportModal({ close }: { close: () => void }) {
     setImporting(true)
     setError('')
     setResult('')
+    setFailedRows([])
     const { data: membership } = await supabase.from('store_members').select('store_id').limit(1).maybeSingle()
     if (!membership) {
       setError('Estabelecimento não encontrado.')
@@ -330,6 +494,7 @@ function ImportModal({ close }: { close: () => void }) {
       const barcode = String(row.codigo_barras || '').trim() || null
       if (!name) {
         failed++
+        setFailedRows(current => [...current, { row: Number(row.__rownum__ || failed), reason: 'Nome obrigatório' }])
         continue
       }
       if (barcode) {
@@ -369,9 +534,19 @@ function ImportModal({ close }: { close: () => void }) {
         status: 'active',
       }
       const { data, error: insertError } = await supabase.from('products').insert(payload).select('id').single()
-      if (insertError) failed++
+      if (insertError) {
+        failed++
+        setFailedRows(current => [...current, { row: failed, reason: insertError.message }])
+      }
       else {
         imported++
+        await supabase.from('product_fiscal').upsert({
+          product_id: data.id,
+          ncm: String(row.ncm || '').trim() || null,
+          cest: String(row.cest || '').trim() || null,
+          cfop: String(row.cfop || '').trim() || null,
+          tax_status: String(row.cst_csosn || '').trim() || null,
+        }, { onConflict: 'product_id' })
         if (initialStock !== 0) await supabase.rpc('adjust_product_stock', { p_product_id: data.id, p_quantity: initialStock, p_reason: 'Estoque inicial da importação' })
       }
     }
@@ -379,7 +554,18 @@ function ImportModal({ close }: { close: () => void }) {
     setImporting(false)
   }
 
-  return <div className="modal-backdrop" onClick={close}><div className="modal import-modal" onClick={event=>event.stopPropagation()}><button className="modal-close" onClick={close}><X size={18}/></button><div className="modal-icon"><CloudUpload size={34}/></div><h2>Importar Produtos</h2><p>Selecione um arquivo XLSX ou CSV com até 10 MB.</p><label className="file-picker"><input type="file" accept=".xlsx,.xls,.csv" onChange={event=>void readFile(event.target.files?.[0])}/><strong>{filename || 'Escolher arquivo'}</strong></label>{rows.length > 0 && <div className="import-preview">{rows.length} registro(s) encontrado(s)</div>}<button className="template-download" onClick={downloadTemplate}><Download size={14}/> Baixar modelo oficial</button>{error && <div className="auth-message">{error}</div>}{result && <div className="auth-message import-result">{result}</div>}<button className="auth-submit" disabled={importing || rows.length === 0} onClick={()=>void importRows()}>{importing ? 'Importando...' : 'Importar produtos'}</button></div></div>
+  function exportErrors() {
+    if (failedRows.length === 0) return
+    const csv = 'linha,motivo\n' + failedRows.map(item => `${item.row},"${item.reason.replaceAll('"','""')}"`).join('\n')
+    const url = URL.createObjectURL(new Blob([csv], { type:'text/csv;charset=utf-8' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'erros_importacao.csv'
+    link.click()
+    URL.revokeObjectURL(url)
+  }
+
+  return <div className="modal-backdrop" onClick={close}><div className="modal import-modal" onClick={event=>event.stopPropagation()}><button className="modal-close" onClick={close}><X size={18}/></button><div className="modal-icon"><CloudUpload size={34}/></div><h2>Importar Produtos</h2><p>Selecione um arquivo XLSX ou CSV com até 10 MB.</p><label className="file-picker"><input type="file" accept=".xlsx,.xls,.csv" onChange={event=>void readFile(event.target.files?.[0])}/><strong>{filename || 'Escolher arquivo'}</strong></label>{rows.length > 0 && <div className="import-preview">{rows.length} registro(s) encontrado(s)</div>}<button className="template-download" onClick={downloadTemplate}><Download size={14}/> Baixar modelo oficial</button>{error && <div className="auth-message">{error}</div>}{result && <div className="auth-message import-result">{result}</div>}{failedRows.length > 0 && <button className="template-download" onClick={exportErrors}><Download size={14}/> Baixar erros</button>}<button className="auth-submit" disabled={importing || rows.length === 0} onClick={()=>void importRows()}>{importing ? 'Importando...' : 'Importar produtos'}</button></div></div>
 }
 
 function AuthScreen() {
@@ -456,7 +642,15 @@ function StoreSetup({ user, onCreated }: { user: User; onCreated: () => void }) 
 function AuthenticatedApp({ user }: { user: User }) {
   const [page, setPage] = useState<Page>('Dashboard')
   const [importOpen, setImportOpen] = useState(false)
-  return <div className="app"><Sidebar page={page} setPage={setPage} user={user}/><main><Header/><div className="content">{page === 'Dashboard' ? <Dashboard/> : page === 'Produtos' ? <Products openImport={()=>setImportOpen(true)}/> : page === 'Equipamentos' ? <Equipment/> : <Placeholder page={page}/>}</div></main>{importOpen && <ImportModal close={()=>setImportOpen(false)}/>}</div>
+  let content
+  if (page === 'Dashboard') content = <Dashboard/>
+  else if (page === 'Produtos') content = <Products openImport={()=>setImportOpen(true)}/>
+  else if (page === 'Vendas') content = <PDV/>
+  else if (page === 'Estoque') content = <StockPage/>
+  else if (page === 'Relatórios') content = <ReportsPage/>
+  else if (page === 'Equipamentos') content = <Equipment/>
+  else content = <Placeholder page={page}/>
+  return <div className="app"><Sidebar page={page} setPage={setPage} user={user}/><main><Header/><div className="content">{content}</div></main>{importOpen && <ImportModal close={()=>setImportOpen(false)}/>}</div>
 }
 
 export default function App() {
