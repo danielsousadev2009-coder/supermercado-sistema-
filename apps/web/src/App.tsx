@@ -4,11 +4,11 @@ import {
   BarChart3, Bell, ChevronDown, CircleCheck, CloudUpload, Download,
   Edit3, Filter, Home, Package, Printer, Scale, Search, Settings,
   ShoppingCart, Trash2, TrendingUp, Warehouse, Plus, ScanLine,
-  X, Users, CreditCard, Monitor, ChevronLeft, ChevronRight,
+  X, Users, CreditCard, Monitor, ChevronRight,
 } from 'lucide-react'
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import type { Session, User } from '@supabase/supabase-js'
 import { supabase } from './lib/supabase'
+import * as XLSX from 'xlsx'
 import './App.css'
 
 type Page = 'Dashboard' | 'Produtos' | 'Estoque' | 'Vendas' | 'Relatórios' | 'Equipamentos' | 'Configurações' | 'Ajuda'
@@ -24,23 +24,24 @@ const navItems: { label: Page; icon: typeof Home }[] = [
   { label: 'Ajuda', icon: Users },
 ]
 
-const chartData = [
-  { name: 'Seg', vendas: 14500 },
-  { name: 'Ter', vendas: 18200 },
-  { name: 'Qua', vendas: 19800 },
-  { name: 'Qui', vendas: 24850 },
-  { name: 'Sex', vendas: 19600 },
-  { name: 'Sab', vendas: 21800 },
-  { name: 'Dom', vendas: 0 },
-]
 
-const products = [
-  { code: '7891000042612', name: 'Refrigerante 2L', category: 'Bebidas', unit: 'Un', cost: 'R$ 6,20', price: 'R$ 12,50', stock: 320, status: 'Ativo' },
-  { code: '7897020300788', name: 'Pão Francês', category: 'Padaria', unit: 'KG', cost: 'R$ 3,80', price: 'R$ 8,20', stock: 85, status: 'Ativo' },
-  { code: '7896025800659', name: 'Água Mineral 500ml', category: 'Bebidas', unit: 'Un', cost: 'R$ 1,40', price: 'R$ 2,50', stock: 520, status: 'Ativo' },
-  { code: '7890000000001', name: 'Banana', category: 'Frutas', unit: 'KG', cost: 'R$ 3,20', price: 'R$ 6,99', stock: 20, status: 'Baixo' },
-  { code: '7891000100104', name: 'Leite Integral 1L', category: 'Laticínios', unit: 'Un', cost: 'R$ 4,20', price: 'R$ 5,99', stock: 30, status: 'Baixo' },
-]
+type Product = {
+  id: string
+  name: string
+  description: string | null
+  barcode: string | null
+  unit: string
+  cost_price: number
+  sale_price: number
+  stock: number
+  minimum_stock: number
+  is_weighed: boolean
+  status: 'active' | 'inactive'
+  category_id: string | null
+  brand_id: string | null
+  categories?: { name: string } | null
+  brands?: { name: string } | null
+}
 
 function Logo() {
   return (
@@ -81,40 +82,181 @@ function Header() {
 }
 
 function Dashboard() {
+  const [activeCount, setActiveCount] = useState<number | null>(null)
+  const [lowCount, setLowCount] = useState<number | null>(null)
+  useEffect(() => {
+    if (!supabase) return
+    void supabase.from('products').select('id', { count: 'exact', head: true }).eq('status', 'active').then(({ count }) => setActiveCount(count))
+    void supabase.from('products').select('id', { count: 'exact', head: true }).eq('status', 'active').lt('stock', 10).then(({ count }) => setLowCount(count))
+  }, [])
   const cards = [
-    { title: 'Vendas Totais', value: 'R$ 48.729,50', change: '+12,5%', icon: TrendingUp, tone: 'green' },
-    { title: 'Produtos Ativos', value: '2.847', change: '+0,8%', icon: Package, tone: 'blue' },
-    { title: 'Estoque Baixo', value: '124', change: '-2,1%', icon: Package, tone: 'orange' },
-    { title: 'Ticket Médio', value: 'R$ 66,45', change: '+8,3%', icon: Users, tone: 'purple' },
+    { title: 'Vendas Totais', value: 'Sem vendas registradas', change: 'Aguardando PDV', icon: TrendingUp, tone: 'green' },
+    { title: 'Produtos Ativos', value: activeCount === null ? 'Carregando...' : String(activeCount), change: 'Catálogo', icon: Package, tone: 'blue' },
+    { title: 'Estoque Baixo', value: lowCount === null ? 'Carregando...' : String(lowCount), change: 'Estoque crítico', icon: Package, tone: 'orange' },
+    { title: 'Ticket Médio', value: 'Sem dados', change: 'Aguardando vendas', icon: Users, tone: 'purple' },
   ]
   return (
     <>
       <div className="title-row"><div><span className="title-icon"><BarChart3 size={21} /></span><div><h1>Dashboard</h1><p>Visão geral da sua loja</p></div></div><button className="period">▣&nbsp; Últimos 30 dias <ChevronDown size={13} /></button></div>
       <div className="metric-grid">{cards.map(({ title, value, change, icon: Icon, tone }) => <div className="metric-card" key={title}><div><span>{title}</span><strong>{value}</strong><small className={tone === 'orange' ? 'down' : 'up'}>{change.startsWith('-') ? '↓' : '↑'} {change}</small></div><div className={`metric-icon ${tone}`}><Icon size={22} /></div></div>)}</div>
       <div className="dashboard-grid">
-        <section className="panel chart-panel"><div className="panel-head"><h2>Vendas dos Últimos 7 Dias</h2><span><i /> Vendas</span></div><div className="chart"><ResponsiveContainer width="100%" height="100%"><AreaChart data={chartData} margin={{ top: 18, right: 5, left: -25, bottom: 0 }}><defs><linearGradient id="greenFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#0fa968" stopOpacity={.20}/><stop offset="100%" stopColor="#0fa968" stopOpacity={.02}/></linearGradient></defs><CartesianGrid stroke="#edf1ef" vertical={false}/><XAxis dataKey="name" tickLine={false} axisLine={false} tick={{fontSize: 11}}/><YAxis tickFormatter={(v) => v === 0 ? '0' : `${v/1000}k`} tickLine={false} axisLine={false} tick={{fontSize: 10}}/><Tooltip formatter={(v) => [`R$ ${Number(v).toLocaleString('pt-BR')}`, 'Vendas']}/><Area type="monotone" dataKey="vendas" stroke="#07965a" strokeWidth={2.5} fill="url(#greenFill)" activeDot={{ r: 4 }}/></AreaChart></ResponsiveContainer></div></section>
-        <section className="panel best-panel"><div className="panel-head"><h2>Produtos Mais Vendidos</h2><span>Ver todos →</span></div><div className="best-list">{['Refrigerante 2L','Pão Francês','Água Mineral 500ml','Banana','Leite Integral 1L'].map((name,i) => <div key={name}><b>{i+1}</b><span className="product-thumb">{['♙','🥖','💧','🍌','🥛'][i]}</span><strong>{name}</strong><em>{['R$ 12.450,00','R$ 8.720,00','R$ 7.955,00','R$ 6.850,00','R$ 5.120,00'][i]}</em></div>)}</div></section>
-        <section className="panel status-panel"><h2>Status da Loja</h2><div className="status-main"><span><CircleCheck size={42} /></span><strong>Tudo funcionando!</strong><small>Todos os sistemas operacionais<br/>sem necessidade.</small></div><div className="status-update"><span><Settings size={17}/></span><div><strong>Última atualização</strong><small>Hoje às 15:48</small></div></div></section>
+        <section className="panel chart-panel"><div className="panel-head"><h2>Vendas dos Últimos 7 Dias</h2><span>Sem dados</span></div><div className="chart empty-chart"><BarChart3 size={38}/><strong>Nenhuma venda registrada</strong><small>O gráfico será preenchido pelo módulo de PDV.</small></div></section>
+        <section className="panel best-panel"><div className="panel-head"><h2>Produtos Mais Vendidos</h2><span>Sem vendas</span></div><div className="table-empty">Nenhum produto vendido ainda.</div></section>
+        <section className="panel status-panel"><h2>Status da Loja</h2><div className="status-main"><span><CircleCheck size={42} /></span><strong>Sistema operacional</strong><small>Supabase conectado.<br/>Equipamentos aguardando teste.</small></div><div className="status-update"><span><Settings size={17}/></span><div><strong>Configuração</strong><small>Usuário autenticado</small></div></div></section>
       </div>
     </>
   )
 }
 
+function ProductModal({ product, close, onSaved }: { product: Product | null; close: () => void; onSaved: () => void }) {
+  const [form, setForm] = useState({
+    name: product?.name || '',
+    description: product?.description || '',
+    barcode: product?.barcode || '',
+    category: product?.categories?.name || '',
+    brand: product?.brands?.name || '',
+    unit: product?.unit || 'UN',
+    cost_price: String(product?.cost_price ?? 0),
+    sale_price: String(product?.sale_price ?? 0),
+    stock: String(product?.stock ?? 0),
+    minimum_stock: String(product?.minimum_stock ?? 0),
+    is_weighed: product?.is_weighed || false,
+    status: product?.status || 'active',
+  })
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  async function save(event: FormEvent) {
+    event.preventDefault()
+    if (!supabase) return
+    setSaving(true)
+    setError('')
+    const { data: membership } = await supabase.from('store_members').select('store_id').limit(1).maybeSingle()
+    if (!membership) {
+      setError('Estabelecimento não encontrado.')
+      setSaving(false)
+      return
+    }
+    const storeId = membership.store_id
+    let categoryId = product?.category_id || null
+    let brandId = product?.brand_id || null
+    if (form.category.trim()) {
+      const { data: category } = await supabase.from('categories').upsert({ store_id: storeId, name: form.category.trim() }, { onConflict: 'store_id,name' }).select('id').single()
+      categoryId = category?.id || categoryId
+    }
+    if (form.brand.trim()) {
+      const { data: brand } = await supabase.from('brands').upsert({ store_id: storeId, name: form.brand.trim() }, { onConflict: 'store_id,name' }).select('id').single()
+      brandId = brand?.id || brandId
+    }
+    const payload = {
+      store_id: storeId,
+      name: form.name.trim(),
+      description: form.description.trim() || null,
+      barcode: form.barcode.trim() || null,
+      category_id: categoryId,
+      brand_id: brandId,
+      unit: form.is_weighed ? 'KG' : form.unit,
+      cost_price: Number(form.cost_price),
+      sale_price: Number(form.sale_price),
+      minimum_stock: Number(form.minimum_stock),
+      is_weighed: form.is_weighed,
+      status: form.status,
+    }
+    const result = product
+      ? await supabase.from('products').update(payload).eq('id', product.id).select('id').single()
+      : await supabase.from('products').insert({ ...payload, stock: 0 }).select('id').single()
+    if (result.error) setError(result.error.message)
+    else {
+      if (!product && Number(form.stock) !== 0) {
+        await supabase.rpc('adjust_product_stock', {
+          p_product_id: result.data.id,
+          p_quantity: Number(form.stock),
+          p_reason: 'Estoque inicial',
+        })
+      }
+      onSaved()
+      close()
+    }
+    setSaving(false)
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={close}>
+      <div className="modal product-modal" onClick={event => event.stopPropagation()}>
+        <button className="modal-close" onClick={close}><X size={18}/></button>
+        <h2>{product ? 'Editar produto' : 'Novo produto'}</h2>
+        <form onSubmit={save} className="product-form">
+          <div className="form-grid">
+            <label className="wide">Nome<input value={form.name} onChange={e => setForm({...form, name:e.target.value})} required /></label>
+            <label>Código de barras<input value={form.barcode} onChange={e => setForm({...form, barcode:e.target.value})} /></label>
+            <label>Categoria<input value={form.category} onChange={e => setForm({...form, category:e.target.value})} /></label>
+            <label>Marca<input value={form.brand} onChange={e => setForm({...form, brand:e.target.value})} /></label>
+            <label>Unidade<select value={form.is_weighed ? 'KG' : form.unit} disabled={form.is_weighed} onChange={e => setForm({...form, unit:e.target.value})}><option value="UN">Unidade</option><option value="KG">Quilograma</option><option value="LT">Litro</option><option value="CX">Caixa</option></select></label>
+            <label>Preço de custo<input type="number" min="0" step="0.01" value={form.cost_price} onChange={e => setForm({...form, cost_price:e.target.value})} /></label>
+            <label>Preço de venda<input type="number" min="0" step="0.01" value={form.sale_price} onChange={e => setForm({...form, sale_price:e.target.value})} /></label>
+            <label>Estoque inicial<input type="number" min="0" step="0.001" value={form.stock} disabled={Boolean(product)} onChange={e => setForm({...form, stock:e.target.value})} /></label>
+            <label>Estoque mínimo<input type="number" min="0" step="0.001" value={form.minimum_stock} onChange={e => setForm({...form, minimum_stock:e.target.value})} /></label>
+            <label>Status<select value={form.status} onChange={e => setForm({...form, status:e.target.value as 'active'|'inactive'})}><option value="active">Ativo</option><option value="inactive">Inativo</option></select></label>
+            <label className="check-label wide"><input type="checkbox" checked={form.is_weighed} onChange={e => setForm({...form, is_weighed:e.target.checked})}/> Produto vendido por peso</label>
+            <label className="wide">Descrição<textarea value={form.description} onChange={e => setForm({...form, description:e.target.value})}/></label>
+          </div>
+          {error && <div className="auth-message">{error}</div>}
+          <button className="auth-submit" disabled={saving}>{saving ? 'Salvando...' : 'Salvar produto'}</button>
+        </form>
+      </div>
+    </div>
+  )
+}
+
 function Products({ openImport }: { openImport: () => void }) {
   const [query, setQuery] = useState('')
-  const filtered = useMemo(() => products.filter(p => p.name.toLowerCase().includes(query.toLowerCase()) || p.code.includes(query)), [query])
+  const [products, setProducts] = useState<Product[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [editing, setEditing] = useState<Product | null | undefined>(undefined)
+
+  async function load() {
+    if (!supabase) return
+    setLoading(true)
+    setError('')
+    const { data, error: requestError } = await supabase
+      .from('products')
+      .select('*,categories(name),brands(name)')
+      .order('name')
+    if (requestError) setError(requestError.message)
+    setProducts((data || []) as Product[])
+    setLoading(false)
+  }
+
+  useEffect(() => { void load() }, [])
+  const filtered = useMemo(() => products.filter(p =>
+    p.name.toLowerCase().includes(query.toLowerCase()) ||
+    (p.barcode || '').includes(query) ||
+    (p.categories?.name || '').toLowerCase().includes(query.toLowerCase())
+  ), [query, products])
+
+  async function removeProduct(product: Product) {
+    if (!supabase || !window.confirm(`Excluir "${product.name}"?`)) return
+    const { error: requestError } = await supabase.from('products').delete().eq('id', product.id)
+    if (requestError) setError(requestError.message)
+    else void load()
+  }
+
   return (
-    <>
-      <div className="products-grid">
-        <section className="panel product-table-panel">
-          <div className="product-title"><div><h1>Produtos</h1><p>Gerenciamento de produtos da loja</p></div><button className="new-product"><Plus size={16}/> Novo Produto <ChevronDown size={13}/></button></div>
-          <div className="table-tools"><label><Search size={15}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Buscar por nome, código ou marca..."/></label><button>Todas as Categorias <ChevronDown size={12}/></button><button>Todas as Marcas <ChevronDown size={12}/></button><button>Todos os Status <ChevronDown size={12}/></button><button className="filter"><Filter size={14}/> Filtros</button></div>
-          <table><thead><tr><th>Código</th><th>Produto</th><th>Categoria</th><th>Unidade</th><th>Preço Venda</th><th>Estoque</th><th>Status</th><th>Ações</th></tr></thead><tbody>{filtered.map(p => <tr key={p.code}><td>{p.code}</td><td>{p.name}</td><td>{p.category}</td><td>{p.unit}</td><td>{p.price}</td><td>{p.stock}</td><td><span className={`status ${p.status === 'Baixo' ? 'low' : 'active'}`}>{p.status === 'Baixo' ? 'Estoque Baixo' : 'Ativo'}</span></td><td><Edit3 size={15}/><Trash2 size={15}/></td></tr>)}</tbody></table>
-          <div className="table-footer"><span>Mostrando 1 a 5 de 2.847 produtos</span><div><button disabled><ChevronLeft size={13}/></button><button className="current">1</button><button>2</button><button>...</button><button>178</button><button><ChevronRight size={13}/></button></div></div>
-        </section>
-        <section className="panel import-panel"><div className="import-title"><h1>Importar Produtos</h1><p>Importe produtos em massa via Excel ou CSV</p></div><div className="import-steps"><div className="done"><span>1</span><small>Enviar</small></div><i/><div><span>2</span><small>Mapear</small></div><i/><div><span>3</span><small>Revisar</small></div><i/><div><span>4</span><small>Importar</small></div></div><button className="dropzone" onClick={openImport}><CloudUpload size={52} strokeWidth={1.4}/><strong>Arraste sua planilha aqui</strong><span>ou clique para selecionar</span><small>XLSX ou CSV • Máx. 10MB</small></button><button className="template" onClick={openImport}><Download size={14}/> Baixar Modelo</button><div className="import-footer"><button onClick={openImport}>Continuar <ChevronRight size={15}/></button></div></section>
-      </div>
-    </>
+    <div className="products-grid">
+      <section className="panel product-table-panel">
+        <div className="product-title"><div><h1>Produtos</h1><p>Gerenciamento de produtos da loja</p></div><button className="new-product" onClick={() => setEditing(null)}><Plus size={16}/> Novo Produto <ChevronDown size={13}/></button></div>
+        <div className="table-tools"><label><Search size={15}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Buscar por nome, código ou categoria..."/></label><button className="filter"><Filter size={14}/> Filtros</button></div>
+        {error && <div className="auth-message table-error">{error}</div>}
+        {loading ? <div className="table-empty">Carregando produtos...</div> : (
+          <table><thead><tr><th>Código</th><th>Produto</th><th>Categoria</th><th>Unidade</th><th>Preço Venda</th><th>Estoque</th><th>Status</th><th>Ações</th></tr></thead><tbody>{filtered.map(p => <tr key={p.id}><td>{p.barcode || '-'}</td><td>{p.name}</td><td>{p.categories?.name || '-'}</td><td>{p.unit}</td><td>{p.sale_price.toLocaleString('pt-BR',{style:'currency',currency:'BRL'})}</td><td>{Number(p.stock).toLocaleString('pt-BR')}</td><td><span className={`status ${p.status === 'inactive' ? 'low' : 'active'}`}>{p.status === 'inactive' ? 'Inativo' : 'Ativo'}</span></td><td><button className="table-action" onClick={() => setEditing(p)}><Edit3 size={15}/></button><button className="table-action danger" onClick={() => void removeProduct(p)}><Trash2 size={15}/></button></td></tr>)}</tbody></table>
+        )}
+        {!loading && filtered.length === 0 && <div className="table-empty">Nenhum produto encontrado.</div>}
+        <div className="table-footer"><span>{filtered.length} produto(s)</span></div>
+      </section>
+      <section className="panel import-panel"><div className="import-title"><h1>Importar Produtos</h1><p>Importe produtos em massa via Excel ou CSV</p></div><button className="dropzone" onClick={openImport}><CloudUpload size={52} strokeWidth={1.4}/><strong>Arraste sua planilha aqui</strong><span>ou clique para selecionar</span><small>XLSX ou CSV • Máx. 10MB</small></button><button className="template" onClick={() => downloadTemplate()}><Download size={14}/> Baixar Modelo</button><div className="import-footer"><button onClick={openImport}>Importar <ChevronRight size={15}/></button></div></section>
+      {editing !== undefined && <ProductModal product={editing} close={() => setEditing(undefined)} onSaved={() => void load()} />}
+    </div>
   )
 }
 
@@ -132,8 +274,112 @@ function Placeholder({ page }: { page: Page }) {
   return <><div className="title-row"><div><span className="title-icon"><Package size={21}/></span><div><h1>{page}</h1><p>Módulo pronto para expansão</p></div></div></div><section className="panel placeholder"><Package size={44}/><h2>{page}</h2><p>Esta área está preparada para receber as próximas funcionalidades.</p></section></>
 }
 
+function downloadTemplate() {
+  const columns = ['codigo_barras','nome','descricao','marca','categoria','unidade','preco_custo','preco_venda','estoque_inicial','estoque_minimo','produto_pesavel','ncm','cest','cfop','cst_csosn']
+  const sheet = XLSX.utils.json_to_sheet([Object.fromEntries(columns.map(column => [column, '']))])
+  const workbook = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(workbook, sheet, 'Produtos')
+  XLSX.writeFile(workbook, 'modelo_produtos.xlsx')
+}
+
 function ImportModal({ close }: { close: () => void }) {
-  return <div className="modal-backdrop" onClick={close}><div className="modal" onClick={e=>e.stopPropagation()}><button className="modal-close" onClick={close}><X size={18}/></button><div className="modal-icon"><CloudUpload size={34}/></div><h2>Importar Produtos</h2><p>Selecione um arquivo XLSX ou CSV com até 10 MB.</p><label className="file-picker"><input type="file" accept=".xlsx,.xls,.csv"/><strong>Escolher arquivo</strong></label><button className="template-download"><Download size={14}/> Baixar modelo oficial</button></div></div>
+  const [rows, setRows] = useState<Record<string, unknown>[]>([])
+  const [filename, setFilename] = useState('')
+  const [error, setError] = useState('')
+  const [importing, setImporting] = useState(false)
+  const [result, setResult] = useState('')
+
+  async function readFile(file?: File) {
+    if (!file) return
+    if (file.size > 10 * 1024 * 1024) {
+      setError('Arquivo maior que 10 MB.')
+      return
+    }
+    if (!/\.(xlsx|xls|csv)$/i.test(file.name)) {
+      setError('Formato permitido: XLSX ou CSV.')
+      return
+    }
+    setError('')
+    setFilename(file.name)
+    try {
+      const buffer = await file.arrayBuffer()
+      const workbook = XLSX.read(buffer, { type: 'array' })
+      const sheet = workbook.Sheets[workbook.SheetNames[0]]
+      setRows(XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' }))
+    } catch {
+      setError('Não foi possível ler a planilha.')
+    }
+  }
+
+  async function importRows() {
+    if (!supabase || rows.length === 0) return
+    setImporting(true)
+    setError('')
+    setResult('')
+    const { data: membership } = await supabase.from('store_members').select('store_id').limit(1).maybeSingle()
+    if (!membership) {
+      setError('Estabelecimento não encontrado.')
+      setImporting(false)
+      return
+    }
+    let imported = 0
+    let skipped = 0
+    let failed = 0
+    for (const row of rows) {
+      const name = String(row.nome || '').trim()
+      const barcode = String(row.codigo_barras || '').trim() || null
+      if (!name) {
+        failed++
+        continue
+      }
+      if (barcode) {
+        const { data: existing } = await supabase.from('products').select('id').eq('store_id', membership.store_id).eq('barcode', barcode).maybeSingle()
+        if (existing) {
+          skipped++
+          continue
+        }
+      }
+      const categoryName = String(row.categoria || '').trim()
+      const brandName = String(row.marca || '').trim()
+      let categoryId: string | null = null
+      let brandId: string | null = null
+      if (categoryName) {
+        const { data } = await supabase.from('categories').upsert({ store_id: membership.store_id, name: categoryName }, { onConflict: 'store_id,name' }).select('id').single()
+        categoryId = data?.id || null
+      }
+      if (brandName) {
+        const { data } = await supabase.from('brands').upsert({ store_id: membership.store_id, name: brandName }, { onConflict: 'store_id,name' }).select('id').single()
+        brandId = data?.id || null
+      }
+      const weighed = ['1','true','sim','s','kg'].includes(String(row.produto_pesavel || '').toLowerCase())
+      const initialStock = Number(row.estoque_inicial || 0)
+      const payload = {
+        store_id: membership.store_id,
+        name,
+        description: String(row.descricao || '').trim() || null,
+        barcode,
+        category_id: categoryId,
+        brand_id: brandId,
+        unit: weighed ? 'KG' : String(row.unidade || 'UN').trim().toUpperCase(),
+        cost_price: Number(row.preco_custo || 0),
+        sale_price: Number(row.preco_venda || 0),
+        stock: 0,
+        minimum_stock: Number(row.estoque_minimo || 0),
+        is_weighed: weighed,
+        status: 'active',
+      }
+      const { data, error: insertError } = await supabase.from('products').insert(payload).select('id').single()
+      if (insertError) failed++
+      else {
+        imported++
+        if (initialStock !== 0) await supabase.rpc('adjust_product_stock', { p_product_id: data.id, p_quantity: initialStock, p_reason: 'Estoque inicial da importação' })
+      }
+    }
+    setResult(`${imported} importado(s), ${skipped} ignorado(s), ${failed} com erro.`)
+    setImporting(false)
+  }
+
+  return <div className="modal-backdrop" onClick={close}><div className="modal import-modal" onClick={event=>event.stopPropagation()}><button className="modal-close" onClick={close}><X size={18}/></button><div className="modal-icon"><CloudUpload size={34}/></div><h2>Importar Produtos</h2><p>Selecione um arquivo XLSX ou CSV com até 10 MB.</p><label className="file-picker"><input type="file" accept=".xlsx,.xls,.csv" onChange={event=>void readFile(event.target.files?.[0])}/><strong>{filename || 'Escolher arquivo'}</strong></label>{rows.length > 0 && <div className="import-preview">{rows.length} registro(s) encontrado(s)</div>}<button className="template-download" onClick={downloadTemplate}><Download size={14}/> Baixar modelo oficial</button>{error && <div className="auth-message">{error}</div>}{result && <div className="auth-message import-result">{result}</div>}<button className="auth-submit" disabled={importing || rows.length === 0} onClick={()=>void importRows()}>{importing ? 'Importando...' : 'Importar produtos'}</button></div></div>
 }
 
 function AuthScreen() {
