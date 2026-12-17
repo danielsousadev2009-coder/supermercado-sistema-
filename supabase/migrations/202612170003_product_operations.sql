@@ -15,6 +15,7 @@ $$;
 revoke all on function public.current_store_id() from public;
 grant execute on function public.current_store_id() to authenticated;
 
+drop policy if exists "store members view fiscal" on public.product_fiscal;
 create policy "store members view fiscal" on public.product_fiscal for all
   using (exists (
     select 1 from public.products p
