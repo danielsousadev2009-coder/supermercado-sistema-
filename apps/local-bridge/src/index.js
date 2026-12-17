@@ -13,7 +13,6 @@ app.get('/health', (_req, res) => {
     status: 'online',
     version: '0.1.0',
     printer: 'not_detected',
-    drawer: 'not_detected',
     scale: 'not_detected',
   })
 })

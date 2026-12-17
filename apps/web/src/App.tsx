@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
+import type { FormEvent } from 'react'
 import {
   BarChart3, Bell, ChevronDown, CircleCheck, CloudUpload, Download,
   Edit3, Filter, Home, Package, Printer, Scale, Search, Settings,
@@ -6,6 +7,8 @@ import {
   X, Users, CreditCard, Monitor, ChevronLeft, ChevronRight,
 } from 'lucide-react'
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import type { Session, User } from '@supabase/supabase-js'
+import { supabase } from './lib/supabase'
 import './App.css'
 
 type Page = 'Dashboard' | 'Produtos' | 'Estoque' | 'Vendas' | 'Relatórios' | 'Equipamentos' | 'Configurações' | 'Ajuda'
@@ -48,7 +51,7 @@ function Logo() {
   )
 }
 
-function Sidebar({ page, setPage }: { page: Page; setPage: (page: Page) => void }) {
+function Sidebar({ page, setPage, user }: { page: Page; setPage: (page: Page) => void; user: User }) {
   return (
     <aside className="sidebar">
       <Logo />
@@ -60,8 +63,8 @@ function Sidebar({ page, setPage }: { page: Page; setPage: (page: Page) => void 
         ))}
       </nav>
       <div className="profile">
-        <div className="avatar">JS</div>
-        <div><strong>João Silva</strong><span>Administrador</span></div>
+        <div className="avatar">{(user.email || 'U').slice(0, 2).toUpperCase()}</div>
+        <div><strong>{user.email}</strong><span>Administrador</span></div>
         <ChevronDown size={14} />
       </div>
     </aside>
@@ -117,11 +120,10 @@ function Products({ openImport }: { openImport: () => void }) {
 
 function Equipment() {
   const equipment = [
-    { name: 'Local Bridge', detail: 'Conectado', status: 'Local: 127.0.0.1:8847', icon: Monitor, action: 'Ver detalhes' },
-    { name: 'Leitor de Código', detail: 'Conectado', status: 'USB HID', icon: ScanLine, action: 'Testar' },
-    { name: 'Impressora Térmica', detail: 'Conectada', status: 'USB', icon: Printer, action: 'Testar' },
-    { name: 'Gaveta de Dinheiro', detail: 'Conectada', status: 'Conexão automática', icon: CreditCard, action: 'Abrir' },
-    { name: 'Balança Comercial', detail: 'Conectada', status: 'Serial: COM3', icon: Scale, action: 'Zerar' },
+    { name: 'Local Bridge', detail: 'Não confirmado', status: 'Local: 127.0.0.1:8847', icon: Monitor, action: 'Verificar' },
+    { name: 'Leitor de Código', detail: 'Não confirmado', status: 'Detecção USB', icon: ScanLine, action: 'Testar' },
+    { name: 'Impressora Térmica', detail: 'Não confirmado', status: 'Detecção USB', icon: Printer, action: 'Testar' },
+    { name: 'Balança Comercial', detail: 'Não confirmado', status: 'Detecção de porta serial', icon: Scale, action: 'Testar' },
   ]
   return <><div className="title-row"><div><span className="title-icon"><Printer size={21}/></span><div><h1>Equipamentos</h1><p>Status dos dispositivos da loja</p></div></div></div><div className="equipment-list">{equipment.map(({name,detail,status,icon:Icon,action})=> <section className="panel equipment-card" key={name}><span className="equipment-icon"><Icon size={25}/></span><div><strong>{name}</strong><small>{status}</small></div><span className="equipment-status"><CircleCheck size={16}/> {detail}</span><button>{action}</button></section>)}</div></>
 }
@@ -134,8 +136,122 @@ function ImportModal({ close }: { close: () => void }) {
   return <div className="modal-backdrop" onClick={close}><div className="modal" onClick={e=>e.stopPropagation()}><button className="modal-close" onClick={close}><X size={18}/></button><div className="modal-icon"><CloudUpload size={34}/></div><h2>Importar Produtos</h2><p>Selecione um arquivo XLSX ou CSV com até 10 MB.</p><label className="file-picker"><input type="file" accept=".xlsx,.xls,.csv"/><strong>Escolher arquivo</strong></label><button className="template-download"><Download size={14}/> Baixar modelo oficial</button></div></div>
 }
 
-export default function App() {
+function AuthScreen() {
+  const [mode, setMode] = useState<'login' | 'signup'>('login')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [message, setMessage] = useState('')
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (!supabase) {
+      setMessage('Configure VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY.')
+      return
+    }
+    setLoading(true)
+    setMessage('')
+    const result = mode === 'login'
+      ? await supabase.auth.signInWithPassword({ email, password })
+      : await supabase.auth.signUp({ email, password })
+    if (result.error) setMessage(result.error.message)
+    else if (mode === 'signup') setMessage('Cadastro realizado. Confirme o e-mail, caso essa confirmação esteja habilitada.')
+    setLoading(false)
+  }
+
+  return (
+    <div className="auth-page">
+      <form className="auth-card" onSubmit={submit}>
+        <div className="auth-logo"><Logo /></div>
+        <h1>{mode === 'login' ? 'Entrar no sistema' : 'Criar conta'}</h1>
+        <p>{mode === 'login' ? 'Acesse o painel da sua loja.' : 'Cadastre o administrador da loja.'}</p>
+        <label>E-mail<input type="email" value={email} onChange={event => setEmail(event.target.value)} required /></label>
+        <label>Senha<input type="password" value={password} onChange={event => setPassword(event.target.value)} minLength={6} required /></label>
+        {message && <div className="auth-message">{message}</div>}
+        <button className="auth-submit" disabled={loading}>{loading ? 'Aguarde...' : mode === 'login' ? 'Entrar' : 'Criar conta'}</button>
+        <button type="button" className="auth-switch" onClick={() => setMode(mode === 'login' ? 'signup' : 'login')}>
+          {mode === 'login' ? 'Criar uma conta' : 'Já tenho uma conta'}
+        </button>
+      </form>
+    </div>
+  )
+}
+
+function StoreSetup({ user, onCreated }: { user: User; onCreated: () => void }) {
+  const [name, setName] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [message, setMessage] = useState('')
+
+  async function createStore(event: FormEvent) {
+    event.preventDefault()
+    if (!supabase) return
+    setLoading(true)
+    setMessage('')
+    const { error } = await supabase.rpc('create_store', { store_name: name })
+    if (error) setMessage(error.message)
+    else onCreated()
+    setLoading(false)
+  }
+
+  return (
+    <div className="auth-page">
+      <form className="auth-card store-card" onSubmit={createStore}>
+        <div className="auth-logo"><Logo /></div>
+        <h1>Configure seu supermercado</h1>
+        <p>Conta: {user.email}</p>
+        <label>Nome do estabelecimento<input value={name} onChange={event => setName(event.target.value)} placeholder="Ex.: Supermercado Central" required /></label>
+        {message && <div className="auth-message">{message}</div>}
+        <button className="auth-submit" disabled={loading}>{loading ? 'Criando...' : 'Criar estabelecimento'}</button>
+      </form>
+    </div>
+  )
+}
+
+function AuthenticatedApp({ user }: { user: User }) {
   const [page, setPage] = useState<Page>('Dashboard')
   const [importOpen, setImportOpen] = useState(false)
-  return <div className="app"><Sidebar page={page} setPage={setPage}/><main><Header/><div className="content">{page === 'Dashboard' ? <Dashboard/> : page === 'Produtos' ? <Products openImport={()=>setImportOpen(true)}/> : page === 'Equipamentos' ? <Equipment/> : <Placeholder page={page}/>}</div></main>{importOpen && <ImportModal close={()=>setImportOpen(false)}/>}</div>
+  return <div className="app"><Sidebar page={page} setPage={setPage} user={user}/><main><Header/><div className="content">{page === 'Dashboard' ? <Dashboard/> : page === 'Produtos' ? <Products openImport={()=>setImportOpen(true)}/> : page === 'Equipamentos' ? <Equipment/> : <Placeholder page={page}/>}</div></main>{importOpen && <ImportModal close={()=>setImportOpen(false)}/>}</div>
+}
+
+export default function App() {
+  const [session, setSession] = useState<Session | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [hasStore, setHasStore] = useState(false)
+  const [storeLoading, setStoreLoading] = useState(false)
+
+  async function refreshStore(user: User) {
+    if (!supabase) return
+    setStoreLoading(true)
+    const { data, error } = await supabase
+      .from('store_members')
+      .select('store_id')
+      .eq('user_id', user.id)
+      .limit(1)
+    setHasStore(!error && Boolean(data && data.length > 0))
+    setStoreLoading(false)
+  }
+
+  useEffect(() => {
+    if (!supabase) {
+      setLoading(false)
+      return
+    }
+    supabase.auth.getSession().then(({ data }) => {
+      setSession(data.session)
+      if (data.session?.user) void refreshStore(data.session.user)
+      setLoading(false)
+    })
+    const { data } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession)
+      if (nextSession?.user) void refreshStore(nextSession.user)
+      else setHasStore(false)
+    })
+    return () => data.subscription.unsubscribe()
+  }, [])
+
+  if (!supabase) return <AuthScreen />
+  if (loading || storeLoading) return <div className="auth-page"><div className="auth-loading">Carregando...</div></div>
+  if (!session?.user) return <AuthScreen />
+  if (!hasStore) return <StoreSetup user={session.user} onCreated={() => void refreshStore(session.user)} />
+  return <AuthenticatedApp user={session.user} />
 }
