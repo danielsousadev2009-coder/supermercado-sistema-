@@ -2,10 +2,10 @@
 
 ## Instalar para iniciar automaticamente
 
-1. Instale o Node.js LTS.
-2. Abra a pasta do projeto.
-3. Execute `apps/local-bridge/windows/install.bat`.
-4. O bridge iniciará minimizado e será executado na inicialização do Windows.
+1. Abra a pasta do projeto no computador da loja.
+2. Dê duplo clique em `Instalar-SuperMarket.cmd`.
+3. Na primeira vez, aceite a instalação do Node.js LTS caso o Windows solicite.
+4. O bridge será instalado, iniciado minimizado e executado automaticamente na próxima inicialização.
 
 Também pode ser executado pelo terminal:
 

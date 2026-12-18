@@ -7,8 +7,19 @@ $scriptPath = Join-Path $PSScriptRoot "start-hidden.cmd"
 
 $node = Get-Command node -ErrorAction SilentlyContinue
 if (-not $node) {
-  throw "Node.js nao encontrado no PATH. Instale o Node.js LTS e execute novamente."
+  $winget = Get-Command winget -ErrorAction SilentlyContinue
+  if ($winget) {
+    Write-Host "Node.js nao encontrado. Instalando Node.js LTS..."
+    winget install OpenJS.NodeJS.LTS --accept-package-agreements --accept-source-agreements --silent
+  }
+  $node = Get-Command node -ErrorAction SilentlyContinue
+  if (-not $node) {
+    throw "Node.js nao foi encontrado. Reinicie o computador e execute o instalador novamente."
+  }
 }
+
+Set-Location $projectRoot
+npm install --ignore-scripts
 
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($shortcutPath)
