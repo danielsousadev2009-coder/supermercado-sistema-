@@ -13,7 +13,7 @@ import writeXlsxFile from 'write-excel-file/browser'
 import Papa from 'papaparse'
 import './App.css'
 
-type Page = 'Dashboard' | 'Produtos' | 'Estoque' | 'Vendas' | 'Relatórios' | 'Equipamentos' | 'Configurações' | 'Ajuda'
+type Page = 'Dashboard' | 'Produtos' | 'Estoque' | 'Vendas' | 'Relatórios' | 'Equipamentos' | 'Configurações' | 'Integração Fiscal' | 'Ajuda'
 
 const navItems: { label: Page; icon: typeof Home }[] = [
   { label: 'Dashboard', icon: Home },
@@ -23,6 +23,7 @@ const navItems: { label: Page; icon: typeof Home }[] = [
   { label: 'Relatórios', icon: BarChart3 },
   { label: 'Equipamentos', icon: Printer },
   { label: 'Configurações', icon: Settings },
+  { label: 'Integração Fiscal', icon: CreditCard },
   { label: 'Ajuda', icon: Users },
 ]
 
@@ -491,6 +492,161 @@ function PDV() {
   )
 }
 
+function FiscalPage() {
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [message, setMessage] = useState('')
+  const [company, setCompany] = useState<{ trade_name:string; legal_name:string; cnpj:string; state_registration:string|null; tax_regime:string|null } | null>(null)
+  const [form, setForm] = useState({
+    environment: 'homologacao',
+    nfeEnabled: false,
+    nfceEnabled: false,
+    nfeSeries: '1',
+    nfeNextNumber: '1',
+    nfceSeries: '1',
+    nfceNextNumber: '1',
+    cscId: '',
+    csc: '',
+    certificatePassword: '',
+  })
+  const [certificateFile, setCertificateFile] = useState<File | null>(null)
+
+  useEffect(() => {
+    if (!supabase) return
+    async function load() {
+      setLoading(true)
+      const { data: membership } = await supabase!.from('store_members').select('store_id').limit(1).maybeSingle()
+      if (!membership) {
+        setLoading(false)
+        return
+      }
+      const [{ data: store }, { data: fiscal }] = await Promise.all([
+        supabase!.from('stores').select('trade_name,legal_name,cnpj,state_registration,tax_regime').eq('id', membership.store_id).maybeSingle(),
+        supabase!.from('fiscal_configurations').select('*').eq('store_id', membership.store_id).maybeSingle(),
+      ])
+      setCompany(store as typeof company)
+      if (fiscal) {
+        setForm({
+          environment: fiscal.environment || 'homologacao',
+          nfeEnabled: Boolean(fiscal.nfe_enabled),
+          nfceEnabled: Boolean(fiscal.nfce_enabled),
+          nfeSeries: String(fiscal.nfe_series || 1),
+          nfeNextNumber: String(fiscal.nfe_next_number || 1),
+          nfceSeries: String(fiscal.nfce_series || 1),
+          nfceNextNumber: String(fiscal.nfce_next_number || 1),
+          cscId: fiscal.csc_id || '',
+          csc: '',
+          certificatePassword: '',
+        })
+      }
+      setLoading(false)
+    }
+    void load()
+  }, [])
+
+  async function save(event: FormEvent) {
+    event.preventDefault()
+    if (!supabase) return
+    setSaving(true)
+    setMessage('')
+    const { data: membership } = await supabase.from('store_members').select('store_id').limit(1).maybeSingle()
+    if (!membership) {
+      setMessage('Estabelecimento não encontrado.')
+      setSaving(false)
+      return
+    }
+    if (form.nfceEnabled && (!form.cscId.trim() || (!form.csc.trim()))) {
+      setMessage('NFC-e exige CSC e identificador do CSC.')
+      setSaving(false)
+      return
+    }
+
+    const { error } = await supabase.rpc('save_fiscal_configuration', {
+      p_environment: form.environment,
+      p_nfe_enabled: form.nfeEnabled,
+      p_nfce_enabled: form.nfceEnabled,
+      p_nfe_series: Number(form.nfeSeries),
+      p_nfe_next_number: Number(form.nfeNextNumber),
+      p_nfce_series: Number(form.nfceSeries),
+      p_nfce_next_number: Number(form.nfceNextNumber),
+      p_csc: form.csc || null,
+      p_csc_id: form.cscId || null,
+      p_certificate_password: form.certificatePassword || null,
+    })
+    if (error) {
+      setMessage(error.message)
+      setSaving(false)
+      return
+    }
+
+    if (certificateFile) {
+      if (!/\.(pfx|p12)$/i.test(certificateFile.name)) {
+        setMessage('O certificado deve estar no formato A1 PFX ou P12.')
+        setSaving(false)
+        return
+      }
+      if (certificateFile.size > 2 * 1024 * 1024) {
+        setMessage('O certificado excede 2 MB.')
+        setSaving(false)
+        return
+      }
+      const path = `${membership.store_id}/${certificateFile.name}`
+      const { error: uploadError } = await supabase.storage
+        .from('fiscal-certificates')
+        .upload(path, certificateFile, { upsert: true, contentType: certificateFile.type || 'application/x-pkcs12' })
+      if (uploadError) {
+        setMessage(uploadError.message)
+        setSaving(false)
+        return
+      }
+      const { error: metadataError } = await supabase.rpc('save_fiscal_certificate_metadata', {
+        p_path: path,
+        p_filename: certificateFile.name,
+        p_expires_at: null,
+      })
+      if (metadataError) {
+        setMessage(metadataError.message)
+        setSaving(false)
+        return
+      }
+    }
+    setCertificateFile(null)
+    setForm(current => ({ ...current, csc: '', certificatePassword: '' }))
+    setMessage('Configuração fiscal salva em ambiente de homologação.')
+    setSaving(false)
+  }
+
+  if (loading) return <><div className="title-row"><div><h1>Integração Fiscal</h1></div></div><section className="panel placeholder"><Settings size={38}/><p>Carregando configuração...</p></section></>
+  return (
+    <>
+      <div className="title-row"><div><span className="title-icon"><CreditCard size={21}/></span><div><h1>Integração Fiscal</h1><p>Configuração individual da empresa</p></div></div></div>
+      <form className="panel fiscal-panel" onSubmit={save}>
+        <div className="fiscal-company">
+          <span>Empresa</span>
+          <strong>{company?.trade_name || company?.legal_name || '-'}</strong>
+          <small>CNPJ {company?.cnpj || '-'} • IE {company?.state_registration || 'Não informado'} • {company?.tax_regime || '-'}</small>
+        </div>
+        <div className="form-grid fiscal-grid">
+          <label>Ambiente<select value={form.environment} onChange={e => setForm({...form,environment:e.target.value})}><option value="homologacao">Homologação</option><option value="producao" disabled>Produção (bloqueada)</option></select></label>
+          <label>Identificador CSC<input value={form.cscId} onChange={e => setForm({...form,cscId:e.target.value})} placeholder="Ex.: 000001" /></label>
+          <label>CSC<input type="password" value={form.csc} onChange={e => setForm({...form,csc:e.target.value})} placeholder="Deixe vazio para manter" /></label>
+          <label>Série NF-e<input type="number" min="1" value={form.nfeSeries} onChange={e => setForm({...form,nfeSeries:e.target.value})}/></label>
+          <label>Próxima NF-e<input type="number" min="1" value={form.nfeNextNumber} onChange={e => setForm({...form,nfeNextNumber:e.target.value})}/></label>
+          <label>Série NFC-e<input type="number" min="1" value={form.nfceSeries} onChange={e => setForm({...form,nfceSeries:e.target.value})}/></label>
+          <label>Próxima NFC-e<input type="number" min="1" value={form.nfceNextNumber} onChange={e => setForm({...form,nfceNextNumber:e.target.value})}/></label>
+          <label>Certificado A1 PFX/P12<input type="file" accept=".pfx,.p12" onChange={e => setCertificateFile(e.target.files?.[0] || null)} /></label>
+          <label>Senha do certificado A1<input type="password" value={form.certificatePassword} onChange={e => setForm({...form,certificatePassword:e.target.value})} placeholder="Será armazenada no Vault" /></label>
+          <label className="check-label"><input type="checkbox" checked={form.nfeEnabled} onChange={e => setForm({...form,nfeEnabled:e.target.checked})}/> Emitir NF-e</label>
+          <label className="check-label"><input type="checkbox" checked={form.nfceEnabled} onChange={e => setForm({...form,nfceEnabled:e.target.checked})}/> Emitir NFC-e</label>
+        </div>
+        {message && <div className="auth-message">{message}</div>}
+        <button className="auth-submit fiscal-save" disabled={saving}>{saving ? 'Salvando...' : 'Salvar integração fiscal'}</button>
+        <div className="fiscal-warning">Produção bloqueada. A emissão real depende de homologação, certificado válido, contingência, autorização fiscal e integração SEFAZ.</div>
+      </form>
+    </>
+  )
+}
+
 function StockPage() {
   const [products, setProducts] = useState<Product[]>([])
   const [loading, setLoading] = useState(true)
@@ -594,6 +750,11 @@ function Placeholder({ page, setPage }: { page: Page; setPage: (page: Page) => v
           <span className="settings-icon"><CreditCard size={22}/></span>
           <div><h2>Pagamentos</h2><p>Dinheiro, cartão e Pix.</p></div>
           <button disabled>Em breve</button>
+        </section>
+        <section className="panel settings-card">
+          <span className="settings-icon"><CreditCard size={22}/></span>
+          <div><h2>Integração Fiscal</h2><p>CNPJ, certificado, CSC e ambiente fiscal.</p></div>
+          <button onClick={() => setPage('Integração Fiscal')}>Configurar</button>
         </section>
       </div>
     </>
@@ -768,6 +929,7 @@ function ImportModal({ close }: { close: () => void }) {
 
 function AuthScreen() {
   const [mode, setMode] = useState<'login' | 'signup'>('login')
+  const [fullName, setFullName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [loading, setLoading] = useState(false)
@@ -783,7 +945,11 @@ function AuthScreen() {
     setMessage('')
     const result = mode === 'login'
       ? await supabase.auth.signInWithPassword({ email, password })
-      : await supabase.auth.signUp({ email, password })
+      : await supabase.auth.signUp({
+          email,
+          password,
+          options: { data: { full_name: fullName.trim() } },
+        })
     if (result.error) setMessage(result.error.message)
     else if (mode === 'signup') setMessage('Cadastro realizado. Confirme o e-mail, caso essa confirmação esteja habilitada.')
     setLoading(false)
@@ -795,6 +961,7 @@ function AuthScreen() {
         <div className="auth-logo"><Logo /></div>
         <h1>{mode === 'login' ? 'Entrar no sistema' : 'Criar conta'}</h1>
         <p>{mode === 'login' ? 'Acesse o painel da sua loja.' : 'Cadastre o administrador da loja.'}</p>
+        {mode === 'signup' && <label>Nome completo<input value={fullName} onChange={event => setFullName(event.target.value)} required /></label>}
         <label>E-mail<input type="email" value={email} onChange={event => setEmail(event.target.value)} required /></label>
         <label>Senha<input type="password" value={password} onChange={event => setPassword(event.target.value)} minLength={6} required /></label>
         {message && <div className="auth-message">{message}</div>}
@@ -807,17 +974,96 @@ function AuthScreen() {
   )
 }
 
+function onlyDigits(value: string) {
+  return value.replace(/\D/g, '')
+}
+
+function validCnpj(value: string) {
+  const cnpj = onlyDigits(value)
+  if (cnpj.length !== 14 || /^(\d)\1+$/.test(cnpj)) return false
+  const weights1 = [5,4,3,2,9,8,7,6,5,4,3,2]
+  const weights2 = [6,5,4,3,2,9,8,7,6,5,4,3,2]
+  let sum = 0
+  for (let index = 0; index < 12; index++) sum += Number(cnpj[index]) * weights1[index]
+  let digit = 11 - (sum % 11)
+  if (digit >= 10) digit = 0
+  if (digit !== Number(cnpj[12])) return false
+  sum = 0
+  for (let index = 0; index < 13; index++) sum += Number(cnpj[index]) * weights2[index]
+  digit = 11 - (sum % 11)
+  if (digit >= 10) digit = 0
+  return digit === Number(cnpj[13])
+}
+
+function validCpf(value: string) {
+  const cpf = onlyDigits(value)
+  if (!cpf) return true
+  if (cpf.length !== 11 || /^(\d)\1+$/.test(cpf)) return false
+  let sum = 0
+  for (let index = 0; index < 9; index++) sum += Number(cpf[index]) * (10 - index)
+  let digit = (sum * 10) % 11
+  if (digit >= 10) digit = 0
+  if (digit !== Number(cpf[9])) return false
+  sum = 0
+  for (let index = 0; index < 10; index++) sum += Number(cpf[index]) * (11 - index)
+  digit = (sum * 10) % 11
+  if (digit >= 10) digit = 0
+  return digit === Number(cpf[10])
+}
+
 function StoreSetup({ user, onCreated }: { user: User; onCreated: () => void }) {
-  const [name, setName] = useState('')
+  const [form, setForm] = useState({
+    legalName: '',
+    tradeName: '',
+    cnpj: '',
+    responsibleName: user.user_metadata?.full_name || '',
+    responsibleCpf: '',
+    stateRegistration: '',
+    taxRegime: 'simples',
+    email: user.email || '',
+    phone: '',
+    postalCode: '',
+    street: '',
+    number: '',
+    complement: '',
+    neighborhood: '',
+    city: '',
+    stateCode: '',
+  })
   const [loading, setLoading] = useState(false)
   const [message, setMessage] = useState('')
 
   async function createStore(event: FormEvent) {
     event.preventDefault()
     if (!supabase) return
+    if (!validCnpj(form.cnpj)) {
+      setMessage('CNPJ inválido.')
+      return
+    }
+    if (form.responsibleCpf && !validCpf(form.responsibleCpf)) {
+      setMessage('CPF do responsável inválido.')
+      return
+    }
     setLoading(true)
     setMessage('')
-    const { error } = await supabase.rpc('create_store', { store_name: name })
+    const { error } = await supabase.rpc('create_company', {
+      p_legal_name: form.legalName,
+      p_trade_name: form.tradeName,
+      p_cnpj: form.cnpj,
+      p_responsible_name: form.responsibleName,
+      p_responsible_cpf: form.responsibleCpf,
+      p_state_registration: form.stateRegistration,
+      p_tax_regime: form.taxRegime,
+      p_email: form.email,
+      p_phone: form.phone,
+      p_postal_code: form.postalCode,
+      p_street: form.street,
+      p_number: form.number,
+      p_complement: form.complement,
+      p_neighborhood: form.neighborhood,
+      p_city: form.city,
+      p_state_code: form.stateCode,
+    })
     if (error) setMessage(error.message)
     else onCreated()
     setLoading(false)
@@ -827,9 +1073,26 @@ function StoreSetup({ user, onCreated }: { user: User; onCreated: () => void }) 
     <div className="auth-page">
       <form className="auth-card store-card" onSubmit={createStore}>
         <div className="auth-logo"><Logo /></div>
-        <h1>Configure seu supermercado</h1>
+        <h1>Cadastre sua empresa</h1>
         <p>Conta: {user.email}</p>
-        <label>Nome do estabelecimento<input value={name} onChange={event => setName(event.target.value)} placeholder="Ex.: Supermercado Central" required /></label>
+        <div className="company-form-grid">
+          <label>Razão social<input value={form.legalName} onChange={e => setForm({...form,legalName:e.target.value})} required /></label>
+          <label>Nome fantasia<input value={form.tradeName} onChange={e => setForm({...form,tradeName:e.target.value})} required /></label>
+          <label>CNPJ<input value={form.cnpj} onChange={e => setForm({...form,cnpj:e.target.value})} placeholder="00.000.000/0000-00" required /></label>
+          <label>Inscrição Estadual<input value={form.stateRegistration} onChange={e => setForm({...form,stateRegistration:e.target.value})} /></label>
+          <label>Responsável legal<input value={form.responsibleName} onChange={e => setForm({...form,responsibleName:e.target.value})} /></label>
+          <label>CPF do responsável<input value={form.responsibleCpf} onChange={e => setForm({...form,responsibleCpf:e.target.value})} placeholder="000.000.000-00" /></label>
+          <label>Regime tributário<select value={form.taxRegime} onChange={e => setForm({...form,taxRegime:e.target.value})}><option value="mei">MEI</option><option value="simples">Simples Nacional</option><option value="presumido">Lucro Presumido</option><option value="real">Lucro Real</option></select></label>
+          <label>E-mail fiscal<input type="email" value={form.email} onChange={e => setForm({...form,email:e.target.value})} /></label>
+          <label>Telefone<input value={form.phone} onChange={e => setForm({...form,phone:e.target.value})} /></label>
+          <label>CEP<input value={form.postalCode} onChange={e => setForm({...form,postalCode:e.target.value})} /></label>
+          <label>Logradouro<input value={form.street} onChange={e => setForm({...form,street:e.target.value})} /></label>
+          <label>Número<input value={form.number} onChange={e => setForm({...form,number:e.target.value})} /></label>
+          <label>Complemento<input value={form.complement} onChange={e => setForm({...form,complement:e.target.value})} /></label>
+          <label>Bairro<input value={form.neighborhood} onChange={e => setForm({...form,neighborhood:e.target.value})} /></label>
+          <label>Cidade<input value={form.city} onChange={e => setForm({...form,city:e.target.value})} /></label>
+          <label>UF<input value={form.stateCode} maxLength={2} onChange={e => setForm({...form,stateCode:e.target.value.toUpperCase()})} /></label>
+        </div>
         {message && <div className="auth-message">{message}</div>}
         <button className="auth-submit" disabled={loading}>{loading ? 'Criando...' : 'Criar estabelecimento'}</button>
       </form>
@@ -847,6 +1110,7 @@ function AuthenticatedApp({ user }: { user: User }) {
   else if (page === 'Estoque') content = <StockPage/>
   else if (page === 'Relatórios') content = <ReportsPage/>
   else if (page === 'Equipamentos') content = <Equipment/>
+  else if (page === 'Integração Fiscal') content = <FiscalPage/>
   else content = <Placeholder page={page} setPage={setPage}/>
   return <div className="app"><Sidebar page={page} setPage={setPage} user={user}/><main><Header/><div className="content">{content}</div></main>{importOpen && <ImportModal close={()=>setImportOpen(false)}/>}</div>
 }

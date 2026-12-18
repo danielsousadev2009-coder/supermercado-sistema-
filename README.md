@@ -35,6 +35,7 @@ Execute em ordem no SQL Editor:
 2. `supabase/migrations/202612170002_auth_bootstrap.sql`
 3. `supabase/migrations/202612170003_product_operations.sql`
 4. `supabase/migrations/202612170004_sales.sql`
+5. `supabase/migrations/202612180005_companies_fiscal.sql`
 
 ## Equipamentos
 
