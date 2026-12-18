@@ -1,20 +1,120 @@
 import express from 'express'
 import cors from 'cors'
+import os from 'node:os'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
 
 const app = express()
 const port = Number(process.env.LOCAL_BRIDGE_PORT || 8847)
 const allowedOrigin = process.env.LOCAL_BRIDGE_ALLOWED_ORIGIN || 'http://localhost:5173'
 
-app.use(cors({ origin: allowedOrigin }))
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || origin === allowedOrigin || /^https:\/\/supermercado-sistema(?:-[^.]+)?\.vercel\.app$/.test(origin) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+      callback(null, true)
+    } else {
+      callback(new Error('Origem não autorizada'))
+    }
+  },
+}))
 app.use(express.json())
 
+async function listWindowsPrinters() {
+  if (process.platform !== 'win32') return []
+  const script = `
+    Get-CimInstance Win32_Printer |
+      Select-Object Name,PortName,Default,DriverName |
+      ConvertTo-Json -Compress
+  `
+  const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true })
+  if (!stdout.trim()) return []
+  const parsed = JSON.parse(stdout)
+  return (Array.isArray(parsed) ? parsed : [parsed]).map(printer => ({
+    name: printer.Name,
+    port: printer.PortName,
+    default: Boolean(printer.Default),
+    driver: printer.DriverName,
+  }))
+}
+
+async function printWindowsText(printerName, text) {
+  if (process.platform !== 'win32') throw new Error('Impressão Epson disponível apenas no Windows')
+  const printer = printerName
+    ? printerName
+    : (await listWindowsPrinters()).find(item =>
+        /epson|tm-|t20|t88|tmt|receipt/i.test(`${item.name} ${item.driver}`)
+      )?.name
+  if (!printer) throw new Error('Nenhuma impressora Epson encontrada no Windows')
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'supermarket-print-'))
+  const file = path.join(tempDir, 'recibo.txt')
+  await fs.writeFile(file, text, 'utf8')
+  const escapedPrinter = printer.replaceAll("'", "''")
+  const escapedFile = file.replaceAll("'", "''")
+  const script = `Get-Content -LiteralPath '${escapedFile}' -Raw | Out-Printer -Name '${escapedPrinter}'`
+  await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true })
+  await fs.rm(tempDir, { recursive: true, force: true })
+  return printer
+}
+
 app.get('/health', (_req, res) => {
+  const printers = process.platform === 'win32'
   res.json({
     status: 'online',
-    version: '0.1.0',
-    printer: 'not_detected',
+    version: '0.1.1',
+    printer: printers ? 'detectable' : 'unsupported_platform',
     scale: 'not_detected',
   })
+})
+
+app.get('/printers', async (_req, res) => {
+  try {
+    const printers = await listWindowsPrinters()
+    res.json({ printers })
+  } catch (error) {
+    res.status(500).json({ error: error.message })
+  }
+})
+
+app.post('/printer/test', async (req, res) => {
+  try {
+    const printer = await printWindowsText(req.body?.printerName, [
+      'SUPERMARKET',
+      'Teste de impressao',
+      new Date().toLocaleString('pt-BR'),
+      '------------------------------------------------',
+      '',
+      '',
+    ].join('\r\n'))
+    res.json({ success: true, printer })
+  } catch (error) {
+    res.status(501).json({ success: false, error: error.message })
+  }
+})
+
+app.post('/printer/receipt', async (req, res) => {
+  try {
+    const sale = req.body?.sale || {}
+    const items = Array.isArray(sale.items) ? sale.items : []
+    const text = [
+      'SUPERMARKET',
+      sale.number ? `Venda: ${sale.number}` : 'Comprovante',
+      new Date().toLocaleString('pt-BR'),
+      '------------------------------------------------',
+      ...items.map(item => `${item.quantity} x ${item.name} - ${item.total}`),
+      '------------------------------------------------',
+      `TOTAL: ${sale.total || 'R$ 0,00'}`,
+      '',
+      '',
+    ].join('\r\n')
+    const printer = await printWindowsText(req.body?.printerName, text)
+    res.json({ success: true, printer })
+  } catch (error) {
+    res.status(501).json({ success: false, error: error.message })
+  }
 })
 
 app.post('/equipment/test', (req, res) => {

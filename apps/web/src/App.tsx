@@ -292,16 +292,45 @@ function Products({ openImport }: { openImport: () => void }) {
 
 function Equipment() {
   const [bridgeStatus, setBridgeStatus] = useState<'online'|'offline'|'checking'>('checking')
+  const [printerStatus, setPrinterStatus] = useState<'not_confirmed'|'testing'|'confirmed'|'error'>('not_confirmed')
+  const [printerMessage, setPrinterMessage] = useState('')
+  const [printers, setPrinters] = useState<Array<{name:string;port:string;default:boolean;driver:string}>>([])
+  const [selectedPrinter, setSelectedPrinter] = useState(localStorage.getItem('selected_printer') || '')
   useEffect(() => {
-    void fetch('http://127.0.0.1:8847/health').then(response => response.ok ? response.json() : Promise.reject()).then(() => setBridgeStatus('online')).catch(() => setBridgeStatus('offline'))
+    void fetch('http://127.0.0.1:8847/health').then(response => response.ok ? response.json() : Promise.reject()).then(() => {
+      setBridgeStatus('online')
+      return fetch('http://127.0.0.1:8847/printers')
+    }).then(response => response?.ok ? response.json() : null).then(data => {
+      if (data?.printers) setPrinters(data.printers)
+    }).catch(() => setBridgeStatus('offline'))
   }, [])
+  async function testPrinter() {
+    setPrinterStatus('testing')
+    setPrinterMessage('')
+    try {
+      const response = await fetch('http://127.0.0.1:8847/printer/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ printerName: selectedPrinter || undefined }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.error || 'Teste não concluído')
+      localStorage.setItem('selected_printer', data.printer)
+      setSelectedPrinter(data.printer)
+      setPrinterStatus('confirmed')
+      setPrinterMessage(`Impressora confirmada: ${data.printer}`)
+    } catch (error) {
+      setPrinterStatus('error')
+      setPrinterMessage(error instanceof Error ? error.message : 'Não foi possível testar')
+    }
+  }
   const equipment = [
     { name: 'Local Bridge', detail: bridgeStatus === 'online' ? 'Online' : bridgeStatus === 'offline' ? 'Offline' : 'Verificando', status: 'Local: 127.0.0.1:8847', icon: Monitor, action: 'Verificar' },
     { name: 'Leitor de Código', detail: 'Não confirmado', status: 'Detecção USB', icon: ScanLine, action: 'Testar' },
     { name: 'Impressora Térmica', detail: 'Não confirmado', status: 'Detecção USB', icon: Printer, action: 'Testar' },
     { name: 'Balança Comercial', detail: 'Não confirmado', status: 'Detecção de porta serial', icon: Scale, action: 'Testar' },
   ]
-  return <><div className="title-row"><div><span className="title-icon"><Printer size={21}/></span><div><h1>Equipamentos</h1><p>Status dos dispositivos da loja</p></div></div></div><div className="equipment-list">{equipment.map(({name,detail,status,icon:Icon,action})=> <section className="panel equipment-card" key={name}><span className="equipment-icon"><Icon size={25}/></span><div><strong>{name}</strong><small>{status}</small></div><span className="equipment-status"><CircleCheck size={16}/> {detail}</span><button>{action}</button></section>)}</div></>
+  return <><div className="title-row"><div><span className="title-icon"><Printer size={21}/></span><div><h1>Equipamentos</h1><p>Status dos dispositivos da loja</p></div></div></div><div className="equipment-list">{equipment.map(({name,detail,status,icon:Icon,action})=> <section className="panel equipment-card" key={name}><span className="equipment-icon"><Icon size={25}/></span><div><strong>{name}</strong><small>{status}</small></div><span className="equipment-status"><CircleCheck size={16}/> {detail}</span><button>{action}</button></section>)}</div><section className="panel printer-test-panel"><h2>Teste de impressão Epson USB</h2><label>Impressora detectada pelo Windows<select value={selectedPrinter} onChange={event => setSelectedPrinter(event.target.value)}><option value="">Selecionar automaticamente</option>{printers.map(printer => <option key={printer.name} value={printer.name}>{printer.name}{printer.default ? ' (Padrão)' : ''}</option>)}</select></label><button onClick={()=>void testPrinter()} disabled={printerStatus === 'testing'}>{printerStatus === 'testing' ? 'Imprimindo teste...' : 'Imprimir teste Epson'}</button>{printerMessage && <p className={printerStatus === 'confirmed' ? 'printer-ok' : 'printer-error'}>{printerMessage}</p>}</section></>
 }
 
 type CartItem = Product & { quantity: number }
@@ -316,6 +345,8 @@ function PDV() {
   const [message, setMessage] = useState('')
   const [processing, setProcessing] = useState(false)
   const [lastSaleId, setLastSaleId] = useState('')
+  const [lastSaleItems, setLastSaleItems] = useState<Array<{quantity:number;name:string;total:string}>>([])
+  const [lastSaleTotal, setLastSaleTotal] = useState('')
 
   useEffect(() => {
     if (!supabase) return
@@ -359,6 +390,12 @@ function PDV() {
     if (error) setMessage(error.message)
     else {
       setLastSaleId(String(data))
+      setLastSaleItems(cart.map(item => ({
+        quantity: item.quantity,
+        name: item.name,
+        total: (item.sale_price * item.quantity).toLocaleString('pt-BR', { style:'currency', currency:'BRL' }),
+      })))
+      setLastSaleTotal(total.toLocaleString('pt-BR', { style:'currency', currency:'BRL' }))
       setMessage(`Venda finalizada: ${total.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}`)
       setCart([])
       setReceived('')
@@ -367,13 +404,33 @@ function PDV() {
     setProcessing(false)
   }
 
-  function printReceipt() {
+  async function printReceipt() {
     if (!lastSaleId) return
+    try {
+      const response = await fetch('http://127.0.0.1:8847/printer/receipt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          printerName: localStorage.getItem('selected_printer') || undefined,
+          sale: {
+            number: lastSaleId.slice(0, 8).toUpperCase(),
+            total: lastSaleTotal,
+            items: lastSaleItems,
+          },
+        }),
+      })
+      if (response.ok) {
+        setMessage('Comprovante enviado à impressora Epson.')
+        return
+      }
+    } catch {
+      // Fallback opens the browser print dialog.
+    }
     const lines = [
       'SUPERMARKET',
       `Venda: ${lastSaleId.slice(0, 8).toUpperCase()}`,
-      ...cart.map(item => `${item.quantity} x ${item.name} - ${(item.sale_price * item.quantity).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}`),
-      `TOTAL: ${total.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}`,
+      ...lastSaleItems.map(item => `${item.quantity} x ${item.name} - ${item.total}`),
+      `TOTAL: ${lastSaleTotal}`,
     ]
     const win = window.open('', '_blank', 'width=420,height=600')
     if (!win) return
