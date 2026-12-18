@@ -147,13 +147,12 @@ function ProductModal({ product, close, onSaved }: { product: Product | null; cl
     if (!supabase) return
     setSaving(true)
     setError('')
-    const { data: membership } = await supabase.from('store_members').select('store_id').limit(1).maybeSingle()
-    if (!membership) {
+    const { data: storeId, error: storeError } = await supabase.rpc('current_store_id')
+    if (storeError || !storeId) {
       setError('Estabelecimento não encontrado.')
       setSaving(false)
       return
     }
-    const storeId = membership.store_id
     let categoryId = product?.category_id || null
     let brandId = product?.brand_id || null
     if (form.category.trim()) {
@@ -358,12 +357,26 @@ function PDV() {
   const [message, setMessage] = useState('')
   const [processing, setProcessing] = useState(false)
   const [lastSaleId, setLastSaleId] = useState('')
-  const [lastSaleItems, setLastSaleItems] = useState<Array<{quantity:number;name:string;total:string}>>([])
+  const [lastSaleItems, setLastSaleItems] = useState<Array<{quantity:number;name:string;total:string;barcode:string|null;unit:string;unitPrice:number}>>([])
   const [lastSaleTotal, setLastSaleTotal] = useState('')
+  const [lastSaleSubtotal, setLastSaleSubtotal] = useState('')
+  const [lastSaleDiscount, setLastSaleDiscount] = useState(0)
+  const [lastSalePayment, setLastSalePayment] = useState('')
+  const [lastSaleFiscalStatus, setLastSaleFiscalStatus] = useState('NÃO EMITIDA')
+  const [storeName, setStoreName] = useState('SuperMarket')
+  const [operatorName, setOperatorName] = useState('Operador')
 
   useEffect(() => {
     if (!supabase) return
     void supabase.from('products').select('*,categories(name),brands(name),product_fiscal(ncm,cest,cfop,origin,tax_status)').eq('status', 'active').order('name').then(({ data }) => setProducts((data || []) as Product[]))
+    void supabase.auth.getUser().then(({ data }) => {
+      setOperatorName(String(data.user?.user_metadata?.full_name || data.user?.email || 'Operador'))
+    })
+    void supabase.rpc('current_store_id').then(async ({ data: storeId }) => {
+      if (!storeId) return
+      const { data } = await supabase!.from('stores').select('trade_name,legal_name').eq('id', storeId).maybeSingle()
+      if (data) setStoreName(String(data.trade_name || data.legal_name || 'SuperMarket'))
+    })
   }, [])
 
   const filtered = useMemo(() => products.filter(product =>
@@ -423,6 +436,7 @@ function PDV() {
     if (error) setMessage(error.message)
     else {
       setLastSaleId(String(data))
+      setLastSaleFiscalStatus('PENDENTE')
       const { error: nfceError } = await supabase.rpc('create_pending_nfce', { p_sale_id: String(data) })
       if (nfceError) setMessage(`Venda finalizada, NFC-e pendente: ${nfceError.message}`)
       else setMessage(`Venda finalizada: ${total.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}`)
@@ -452,6 +466,7 @@ function PDV() {
         })
         if (fiscalResponse.ok) {
           const fiscalResult = await fiscalResponse.json()
+          setLastSaleFiscalStatus(fiscalResult.success ? 'NFC-e AUTORIZADA' : 'NFC-e REJEITADA')
           await supabase
             .from('fiscal_documents')
             .update({
@@ -472,17 +487,25 @@ function PDV() {
             : `Venda finalizada. NFC-e rejeitada: ${fiscalResult.errorMessage || fiscalResult.errorHint || 'verifique os dados'}`)
         } else {
           const fiscalError = await fiscalResponse.json()
+          setLastSaleFiscalStatus('NFC-e NÃO TRANSMITIDA')
           setMessage(`Venda finalizada. NFC-e não transmitida: ${fiscalError.error || fiscalError.details || 'configuração pendente'}`)
         }
       } catch {
+        setLastSaleFiscalStatus('NFC-e INDISPONÍVEL')
         setMessage('Venda finalizada. Conexão fiscal indisponível.')
       }
       setLastSaleItems(cart.map(item => ({
         quantity: item.quantity,
         name: item.name,
         total: (item.sale_price * item.quantity).toLocaleString('pt-BR', { style:'currency', currency:'BRL' }),
+        barcode: item.barcode,
+        unit: item.unit,
+        unitPrice: Number(item.sale_price),
       })))
       setLastSaleTotal(total.toLocaleString('pt-BR', { style:'currency', currency:'BRL' }))
+      setLastSaleSubtotal(subtotal.toLocaleString('pt-BR', { style:'currency', currency:'BRL' }))
+      setLastSaleDiscount(Number(discount || 0))
+      setLastSalePayment(({ cash: 'DINHEIRO', debit: 'CARTÃO DÉBITO', credit: 'CARTÃO CRÉDITO', pix: 'PIX' })[payment])
       setCart([])
       setReceived('')
       setDiscount('0')
@@ -493,6 +516,30 @@ function PDV() {
 
   async function printReceipt() {
     if (!lastSaleId) return
+    const saleNumber = lastSaleId.slice(0, 8).toUpperCase()
+    const separator = '------------------------------------------'
+    const receiptText = [
+      storeName.toUpperCase(),
+      'COMPROVANTE DE VENDA',
+      `Venda: ${saleNumber}`,
+      new Date().toLocaleString('pt-BR'),
+      separator,
+      'ITEM CÓDIGO DESCRIÇÃO',
+      'QTD UN.                         VL. ITEM',
+      ...lastSaleItems.flatMap((item, index) => [
+        `${index + 1} ${item.barcode || '-'} ${item.name}`,
+        `${item.quantity} ${item.unit} x ${item.unitPrice.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })} = ${item.total}`,
+      ]),
+      separator,
+      `SUBTOTAL: ${lastSaleSubtotal}`,
+      ...(lastSaleDiscount > 0 ? [`DESCONTO: ${lastSaleDiscount.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}`] : []),
+      `TOTAL: ${lastSaleTotal}`,
+      lastSalePayment,
+      `OPERADOR: ${operatorName}`,
+      `NFC-e: ${lastSaleFiscalStatus}`,
+      '',
+      '',
+    ].join('\r\n')
     try {
       const response = await fetch('http://127.0.0.1:8847/printer/receipt', {
         method: 'POST',
@@ -500,9 +547,7 @@ function PDV() {
         body: JSON.stringify({
           printerName: localStorage.getItem('selected_printer') || undefined,
           sale: {
-            number: lastSaleId.slice(0, 8).toUpperCase(),
-            total: lastSaleTotal,
-            items: lastSaleItems,
+            receiptText,
           },
         }),
       })
@@ -513,16 +558,15 @@ function PDV() {
     } catch {
       // Fallback opens the browser print dialog.
     }
-    const lines = [
-      'SUPERMARKET',
-      `Venda: ${lastSaleId.slice(0, 8).toUpperCase()}`,
-      ...lastSaleItems.map(item => `${item.quantity} x ${item.name} - ${item.total}`),
-      `TOTAL: ${lastSaleTotal}`,
-    ]
     const win = window.open('', '_blank', 'width=420,height=600')
     if (!win) return
-    win.document.write(`<html><head><title>Comprovante</title></head><body style="font-family:monospace;padding:20px">${lines.map(line => `<div>${line}</div>`).join('')}</body></html>`)
+    win.document.write('<html><head><title>Comprovante de venda</title><style>@page{size:58mm auto;margin:2mm}body{font-family:monospace;margin:0}pre{white-space:pre-wrap;font-size:10px}</style></head><body></body></html>')
+    const receipt = win.document.createElement('pre')
+    receipt.textContent = receiptText
+    win.document.body.appendChild(receipt)
     win.document.close()
+    win.focus()
+    win.print()
   }
 
   useEffect(() => {
@@ -620,12 +664,13 @@ function FiscalPage() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState('')
+  const [fiscalTab, setFiscalTab] = useState<'nfce' | 'nfe'>('nfce')
   const [providerStatus, setProviderStatus] = useState<'blocked'|'configured'|'homologation_ready'|'homologation_tested'>('blocked')
   const [bridgeFiscalStatus, setBridgeFiscalStatus] = useState<Record<string, unknown> | null>(null)
   const [hasCertificate, setHasCertificate] = useState(false)
   const [certificatePath, setCertificatePath] = useState('')
   const [hasCsc, setHasCsc] = useState(false)
-  const [documents, setDocuments] = useState<Array<{id:string;number:number;series:number;status:string;environment:string;created_at:string;access_key:string|null;protocol:string|null}>>([])
+  const [documents, setDocuments] = useState<Array<{id:string;number:number;series:number;status:string;environment:string;document_type:'nfce'|'nfe';created_at:string;access_key:string|null;protocol:string|null}>>([])
   const [company, setCompany] = useState<{
     trade_name:string
     legal_name:string
@@ -718,18 +763,18 @@ function FiscalPage() {
     if (!supabase) return
     async function load() {
       setLoading(true)
-      const { data: membership } = await supabase!.from('store_members').select('store_id').limit(1).maybeSingle()
-      if (!membership) {
+      const { data: storeId, error: storeError } = await supabase!.rpc('current_store_id')
+      if (storeError || !storeId) {
         setLoading(false)
         return
       }
       const [{ data: store }, { data: fiscal }] = await Promise.all([
-        supabase!.from('stores').select('trade_name,legal_name,cnpj,state_registration,tax_regime,cep,street,number,complement,neighborhood,city,state_code').eq('id', membership.store_id).maybeSingle(),
-        supabase!.from('fiscal_configurations').select('*').eq('store_id', membership.store_id).maybeSingle(),
+        supabase!.from('stores').select('trade_name,legal_name,cnpj,state_registration,tax_regime,cep,street,number,complement,neighborhood,city,state_code').eq('id', storeId).maybeSingle(),
+        supabase!.from('fiscal_configurations').select('*').eq('store_id', storeId).maybeSingle(),
       ])
       const { data: fiscalDocuments } = await supabase!
         .from('fiscal_documents')
-        .select('id,number,series,status,environment,created_at,access_key,protocol')
+        .select('id,number,series,status,environment,document_type,created_at,access_key,protocol')
         .order('created_at', { ascending: false })
         .limit(10)
       setCompany(store as typeof company)
@@ -755,7 +800,7 @@ function FiscalPage() {
           municipalRegistration: fiscal.municipal_registration || '',
         })
       }
-      setDocuments((fiscalDocuments || []) as Array<{id:string;number:number;series:number;status:string;environment:string;created_at:string;access_key:string|null;protocol:string|null}>)
+      setDocuments((fiscalDocuments || []) as Array<{id:string;number:number;series:number;status:string;environment:string;document_type:'nfce'|'nfe';created_at:string;access_key:string|null;protocol:string|null}>)
       void fetch('http://127.0.0.1:8847/fiscal/status')
         .then(response => response.ok ? response.json() : Promise.reject())
         .then((status: Record<string, unknown>) => setBridgeFiscalStatus(status))
@@ -770,40 +815,62 @@ function FiscalPage() {
     if (!supabase) return
     setSaving(true)
     setMessage('')
-    const { data: membership } = await supabase.from('store_members').select('store_id').limit(1).maybeSingle()
-    if (!membership) {
+    const { data: storeId, error: storeError } = await supabase.rpc('current_store_id')
+    if (storeError || !storeId) {
       setMessage('Estabelecimento não encontrado.')
       setSaving(false)
       return
     }
-    if (form.nfceEnabled && (!form.cscId.trim() || (!form.csc.trim() && !hasCsc))) {
+    if (fiscalTab === 'nfce' && form.nfceEnabled && (!form.cscId.trim() || (!form.csc.trim() && !hasCsc))) {
       setMessage('NFC-e exige CSC e identificador do CSC.')
       setSaving(false)
       return
     }
-    if (form.nfceEnabled && (!form.uf.trim() || !/^\d{7}$/.test(form.municipalityCode.trim()))) {
+    if (fiscalTab === 'nfce' && form.nfceEnabled && (!form.uf.trim() || !/^\d{7}$/.test(form.municipalityCode.trim()))) {
       setMessage('NFC-e exige UF e código municipal IBGE com 7 dígitos.')
       setSaving(false)
       return
     }
-    if (form.nfceEnabled && !hasCertificate && !certificateFile) {
-      setMessage('NFC-e exige certificado A1 PFX/P12.')
+    if ((fiscalTab === 'nfce' && form.nfceEnabled || fiscalTab === 'nfe' && form.nfeEnabled) && !hasCertificate && !certificateFile) {
+      setMessage(`${fiscalTab === 'nfce' ? 'NFC-e' : 'NF-e'} exige certificado A1 PFX/P12.`)
       setSaving(false)
       return
     }
-
-    const { error } = await supabase.rpc('save_nfce_configuration', {
-      p_environment: form.environment,
-      p_enabled: form.nfceEnabled,
-      p_uf: form.uf,
-      p_ibge_municipality_code: form.municipalityCode,
-      p_municipal_registration: form.municipalRegistration,
-      p_nfce_series: Number(form.nfceSeries),
-      p_nfce_next_number: Number(form.nfceNextNumber),
-      p_csc_id: form.cscId || null,
-      p_csc: form.csc || null,
-      p_certificate_password: form.certificatePassword || null,
-    })
+    if (certificateFile && !/\.(pfx|p12)$/i.test(certificateFile.name)) {
+      setMessage('O certificado deve estar no formato A1 PFX ou P12.')
+      setSaving(false)
+      return
+    }
+    if (certificateFile && certificateFile.size > 2 * 1024 * 1024) {
+      setMessage('O certificado excede 2 MB.')
+      setSaving(false)
+      return
+    }
+    const { error } = fiscalTab === 'nfce'
+      ? await supabase.rpc('save_nfce_configuration', {
+          p_environment: form.environment,
+          p_enabled: form.nfceEnabled,
+          p_uf: form.uf,
+          p_ibge_municipality_code: form.municipalityCode,
+          p_municipal_registration: form.municipalRegistration,
+          p_nfce_series: Number(form.nfceSeries),
+          p_nfce_next_number: Number(form.nfceNextNumber),
+          p_csc_id: form.cscId || null,
+          p_csc: form.csc || null,
+          p_certificate_password: form.certificatePassword || null,
+        })
+      : await supabase.rpc('save_fiscal_configuration', {
+          p_environment: form.environment,
+          p_nfe_enabled: form.nfeEnabled,
+          p_nfce_enabled: form.nfceEnabled,
+          p_nfe_series: Number(form.nfeSeries),
+          p_nfe_next_number: Number(form.nfeNextNumber),
+          p_nfce_series: Number(form.nfceSeries),
+          p_nfce_next_number: Number(form.nfceNextNumber),
+          p_csc: form.csc || null,
+          p_csc_id: form.cscId || null,
+          p_certificate_password: form.certificatePassword || null,
+        })
     if (error) {
       setMessage(error.message)
       setSaving(false)
@@ -811,17 +878,7 @@ function FiscalPage() {
     }
 
     if (certificateFile) {
-      if (!/\.(pfx|p12)$/i.test(certificateFile.name)) {
-        setMessage('O certificado deve estar no formato A1 PFX ou P12.')
-        setSaving(false)
-        return
-      }
-      if (certificateFile.size > 2 * 1024 * 1024) {
-        setMessage('O certificado excede 2 MB.')
-        setSaving(false)
-        return
-      }
-      const path = `${membership.store_id}/${certificateFile.name}`
+      const path = `${storeId}/${certificateFile.name}`
       const { error: uploadError } = await supabase.storage
         .from('fiscal-certificates')
         .upload(path, certificateFile, { upsert: true, contentType: certificateFile.type || 'application/x-pkcs12' })
@@ -844,10 +901,10 @@ function FiscalPage() {
     const selectedCertificate = certificateFile
     setCertificateFile(null)
     setForm(current => ({ ...current, csc: '', certificatePassword: '' }))
-    setHasCertificate(form.nfceEnabled ? true : hasCertificate)
-    setMessage('Configuração fiscal salva. Testando conexão automática...')
+    setHasCertificate(selectedCertificate ? true : hasCertificate)
 
-    if (form.nfceEnabled) {
+    if (fiscalTab === 'nfce' && form.nfceEnabled) {
+      setMessage('Configuração salva. Testando conexão automática...')
       try {
         let certificateBase64 = ''
         if (selectedCertificate) {
@@ -907,19 +964,22 @@ function FiscalPage() {
         })
         setMessage('Configuração salva, mas o Local Bridge fiscal não está disponível.')
       }
-    } else {
+    } else if (fiscalTab === 'nfce') {
       setProviderStatus('configured')
       await supabase.rpc('set_fiscal_provider_status', {
         p_provider: 'open_source',
         p_status: 'configured',
         p_status_message: 'Configuração NFC-e desativada',
       })
-      setMessage('Configuração fiscal salva em ambiente de homologação.')
+      setMessage('Configuração NFC-e salva em ambiente de homologação.')
+    } else {
+      setMessage('Configuração NF-e salva em ambiente de homologação.')
     }
     setSaving(false)
   }
 
   if (loading) return <><div className="title-row"><div><h1>Integração Fiscal</h1></div></div><section className="panel placeholder"><Settings size={38}/><p>Carregando configuração...</p></section></>
+  const visibleDocuments = documents.filter(document => document.document_type === fiscalTab)
   return (
     <>
       <div className="title-row"><div><span className="title-icon"><CreditCard size={21}/></span><div><h1>Integração Fiscal</h1><p>Configuração individual da empresa</p></div></div></div>
@@ -929,48 +989,66 @@ function FiscalPage() {
           <strong>{company?.trade_name || company?.legal_name || '-'}</strong>
           <small>CNPJ {company?.cnpj || '-'} • IE {company?.state_registration || 'Não informado'} • {company?.tax_regime || '-'}</small>
         </div>
-        <div className="form-grid fiscal-grid">
+        <div className="form-grid fiscal-grid fiscal-environment">
           <label>Ambiente<select value={form.environment} onChange={e => setForm({...form,environment:e.target.value})}><option value="homologacao">Homologação</option><option value="producao" disabled>Produção (bloqueada)</option></select></label>
-          <label>UF<input value={form.uf} maxLength={2} onChange={e => setForm({...form,uf:e.target.value.toUpperCase()})} placeholder="MA" /></label>
-          <label>Código IBGE do município<input value={form.municipalityCode} onChange={e => setForm({...form,municipalityCode:onlyDigits(e.target.value)})} placeholder="7 dígitos" maxLength={7} /></label>
-          <label>Nome do município<input value={form.municipalityName} onChange={e => setForm({...form,municipalityName:e.target.value})} placeholder="Ex.: Açailândia" /></label>
-          <label>Inscrição municipal<input value={form.municipalRegistration} onChange={e => setForm({...form,municipalRegistration:e.target.value})} /></label>
-          <label>Identificador CSC<input value={form.cscId} onChange={e => setForm({...form,cscId:e.target.value})} placeholder="Ex.: 000001" /></label>
-          <label>CSC<input type="password" value={form.csc} onChange={e => setForm({...form,csc:e.target.value})} placeholder="Deixe vazio para manter" /></label>
-          <label>Série NF-e<input type="number" min="1" value={form.nfeSeries} onChange={e => setForm({...form,nfeSeries:e.target.value})}/></label>
-          <label>Próxima NF-e<input type="number" min="1" value={form.nfeNextNumber} onChange={e => setForm({...form,nfeNextNumber:e.target.value})}/></label>
-          <label>Série NFC-e<input type="number" min="1" value={form.nfceSeries} onChange={e => setForm({...form,nfceSeries:e.target.value})}/></label>
-          <label>Próxima NFC-e<input type="number" min="1" value={form.nfceNextNumber} onChange={e => setForm({...form,nfceNextNumber:e.target.value})}/></label>
-          <label>Certificado A1 PFX/P12<input type="file" accept=".pfx,.p12" onChange={e => setCertificateFile(e.target.files?.[0] || null)} /></label>
-          <label>Senha do certificado A1<input type="password" value={form.certificatePassword} onChange={e => setForm({...form,certificatePassword:e.target.value})} placeholder="Será armazenada no Vault" /></label>
-          <label className="check-label"><input type="checkbox" checked={form.nfeEnabled} onChange={e => setForm({...form,nfeEnabled:e.target.checked})}/> Emitir NF-e</label>
-          <label className="check-label"><input type="checkbox" checked={form.nfceEnabled} onChange={e => setForm({...form,nfceEnabled:e.target.checked})}/> Emitir NFC-e</label>
         </div>
+        <div className="fiscal-tabs" role="tablist" aria-label="Tipo de documento fiscal">
+          <button type="button" role="tab" id="fiscal-tab-nfce" aria-selected={fiscalTab === 'nfce'} aria-controls="fiscal-panel-nfce" className={fiscalTab === 'nfce' ? 'active' : ''} onClick={() => setFiscalTab('nfce')}>NFC-e</button>
+          <button type="button" role="tab" id="fiscal-tab-nfe" aria-selected={fiscalTab === 'nfe'} aria-controls="fiscal-panel-nfe" className={fiscalTab === 'nfe' ? 'active' : ''} onClick={() => setFiscalTab('nfe')}>NF-e</button>
+        </div>
+        <section className="fiscal-tab-panel" role="tabpanel" id={`fiscal-panel-${fiscalTab}`} aria-labelledby={`fiscal-tab-${fiscalTab}`}>
+          {fiscalTab === 'nfce' ? (
+            <div className="form-grid fiscal-grid">
+              <label>UF<input value={form.uf} maxLength={2} onChange={e => setForm({...form,uf:e.target.value.toUpperCase()})} placeholder="MA" /></label>
+              <label>Código IBGE do município<input value={form.municipalityCode} onChange={e => setForm({...form,municipalityCode:onlyDigits(e.target.value)})} placeholder="7 dígitos" maxLength={7} /></label>
+              <label>Nome do município<input value={form.municipalityName} onChange={e => setForm({...form,municipalityName:e.target.value})} placeholder="Ex.: Açailândia" /></label>
+              <label>Inscrição municipal<input value={form.municipalRegistration} onChange={e => setForm({...form,municipalRegistration:e.target.value})} /></label>
+              <label>Identificador CSC<input value={form.cscId} onChange={e => setForm({...form,cscId:e.target.value})} placeholder="Ex.: 000001" /></label>
+              <label>CSC<input type="password" value={form.csc} onChange={e => setForm({...form,csc:e.target.value})} placeholder="Deixe vazio para manter" /></label>
+              <label>Série NFC-e<input type="number" min="1" value={form.nfceSeries} onChange={e => setForm({...form,nfceSeries:e.target.value})}/></label>
+              <label>Próxima NFC-e<input type="number" min="1" value={form.nfceNextNumber} onChange={e => setForm({...form,nfceNextNumber:e.target.value})}/></label>
+              <label className="check-label"><input type="checkbox" checked={form.nfceEnabled} onChange={e => setForm({...form,nfceEnabled:e.target.checked})}/> Emitir NFC-e</label>
+            </div>
+          ) : (
+            <div className="form-grid fiscal-grid">
+              <label>Série NF-e<input type="number" min="1" value={form.nfeSeries} onChange={e => setForm({...form,nfeSeries:e.target.value})}/></label>
+              <label>Próxima NF-e<input type="number" min="1" value={form.nfeNextNumber} onChange={e => setForm({...form,nfeNextNumber:e.target.value})}/></label>
+              <label className="check-label"><input type="checkbox" checked={form.nfeEnabled} onChange={e => setForm({...form,nfeEnabled:e.target.checked})}/> Emitir NF-e</label>
+            </div>
+          )}
+          <div className="fiscal-certificate">
+            <h2>Certificado compartilhado</h2>
+            <div className="form-grid fiscal-grid">
+              <label>Certificado A1 PFX/P12<input type="file" accept=".pfx,.p12" onChange={e => setCertificateFile(e.target.files?.[0] || null)} /></label>
+              <label>Senha do certificado A1<input type="password" value={form.certificatePassword} onChange={e => setForm({...form,certificatePassword:e.target.value})} placeholder="Será armazenada no Vault" /></label>
+            </div>
+          </div>
+        </section>
         {message && <div className="auth-message">{message}</div>}
-        <button className="auth-submit fiscal-save" disabled={saving}>{saving ? 'Salvando...' : 'Salvar integração fiscal'}</button>
-        <div className="fiscal-warning">Produção bloqueada. A emissão real depende de homologação, certificado válido, contingência, autorização fiscal e integração SEFAZ.</div>
-        <div className="fiscal-provider">
+        <button className="auth-submit fiscal-save" disabled={saving}>{saving ? 'Salvando...' : `Salvar ${fiscalTab === 'nfce' ? 'NFC-e' : 'NF-e'}`}</button>
+        <div className="fiscal-warning">Produção bloqueada. A emissão real depende de homologação, certificado válido, autorização fiscal e integração SEFAZ.</div>
+        {fiscalTab === 'nfce' && <div className="fiscal-provider">
           <div>
-            <strong>Conexão SEFAZ</strong>
+            <strong>Conexão SEFAZ — NFC-e</strong>
             <small>Status: {providerStatus === 'blocked' ? 'Bloqueada — credenciais pendentes' : providerStatus}</small>
             {bridgeFiscalStatus?.status === 'bridge_offline' && <small>Local Bridge não está disponível neste computador.</small>}
           </div>
           <button type="button" onClick={() => void testFiscalConnection()}>Testar conexão fiscal</button>
-        </div>
+        </div>}
         <div className="fiscal-documents">
-          <h2>Documentos fiscais recentes</h2>
-          {documents.length === 0 ? (
+          <h2>Documentos {fiscalTab === 'nfce' ? 'NFC-e' : 'NF-e'} recentes</h2>
+          {visibleDocuments.length === 0 ? (
             <p>Nenhum documento fiscal gerado.</p>
           ) : (
             <table>
               <thead><tr><th>Documento</th><th>Série/Número</th><th>Ambiente</th><th>Status</th><th>Ação</th></tr></thead>
-              <tbody>{documents.map(document => (
+              <tbody>{visibleDocuments.map(document => (
                 <tr key={document.id}>
-                  <td>NFC-e</td>
+                  <td>{document.document_type === 'nfce' ? 'NFC-e' : 'NF-e'}</td>
                   <td>{document.series}/{document.number}</td>
                   <td>{document.environment}</td>
                   <td>{document.status}</td>
-                  <td>{document.status === 'authorized' ? <button type="button" onClick={() => void cancelFiscalDocument(document)}>Cancelar</button> : '-'}</td>
+                  <td>{document.document_type === 'nfce' && document.status === 'authorized' ? <button type="button" onClick={() => void cancelFiscalDocument(document)}>Cancelar</button> : '-'}</td>
                 </tr>
               ))}</tbody>
             </table>
@@ -1168,8 +1246,8 @@ function ImportModal({ close }: { close: () => void }) {
     setError('')
     setResult('')
     setFailedRows([])
-    const { data: membership } = await supabase.from('store_members').select('store_id').limit(1).maybeSingle()
-    if (!membership) {
+    const { data: storeId, error: storeError } = await supabase.rpc('current_store_id')
+    if (storeError || !storeId) {
       setError('Estabelecimento não encontrado.')
       setImporting(false)
       return
@@ -1186,7 +1264,7 @@ function ImportModal({ close }: { close: () => void }) {
         continue
       }
       if (barcode) {
-        const { data: existing } = await supabase.from('products').select('id').eq('store_id', membership.store_id).eq('barcode', barcode).maybeSingle()
+        const { data: existing } = await supabase.from('products').select('id').eq('store_id', storeId).eq('barcode', barcode).maybeSingle()
         if (existing) {
           skipped++
           continue
@@ -1197,11 +1275,11 @@ function ImportModal({ close }: { close: () => void }) {
       let categoryId: string | null = null
       let brandId: string | null = null
       if (categoryName) {
-        const { data } = await supabase.from('categories').upsert({ store_id: membership.store_id, name: categoryName }, { onConflict: 'store_id,name' }).select('id').single()
+        const { data } = await supabase.from('categories').upsert({ store_id: storeId, name: categoryName }, { onConflict: 'store_id,name' }).select('id').single()
         categoryId = data?.id || null
       }
       if (brandName) {
-        const { data } = await supabase.from('brands').upsert({ store_id: membership.store_id, name: brandName }, { onConflict: 'store_id,name' }).select('id').single()
+        const { data } = await supabase.from('brands').upsert({ store_id: storeId, name: brandName }, { onConflict: 'store_id,name' }).select('id').single()
         brandId = data?.id || null
       }
       const weighed = ['1','true','sim','s','kg'].includes(String(row.produto_pesavel || '').toLowerCase())
@@ -1212,7 +1290,7 @@ function ImportModal({ close }: { close: () => void }) {
         continue
       }
       const payload = {
-        store_id: membership.store_id,
+        store_id: storeId,
         name,
         description: String(row.descricao || '').trim() || null,
         barcode,

@@ -193,7 +193,9 @@ function startBridge() {
         const body = await readJson(request)
         const sale = body.sale || {}
         const items = Array.isArray(sale.items) ? sale.items : []
-        const text = [
+        const text = typeof sale.receiptText === 'string' && sale.receiptText.trim()
+          ? sale.receiptText
+          : [
           'SUPERMARKET',
           sale.number ? `Venda: ${sale.number}` : 'Comprovante',
           new Date().toLocaleString('pt-BR'),
@@ -203,7 +205,7 @@ function startBridge() {
           `TOTAL: ${sale.total || 'R$ 0,00'}`,
           '',
           '',
-        ].join('\r\n')
+          ].join('\r\n')
         const printer = await printWindowsText(body.printerName, text)
         return sendJson(response, 200, { success: true, printer })
       } catch (error) {

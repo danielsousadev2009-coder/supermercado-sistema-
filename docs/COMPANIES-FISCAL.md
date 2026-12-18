@@ -29,6 +29,14 @@ Campos:
 - Identificador CSC
 - Certificado A1 PFX/P12
 
+Na interface, NFC-e e NF-e possuem abas separadas. Ambiente e certificado A1 sao compartilhados; CSC e dados municipais aparecem na aba NFC-e.
+
+## Status de emissao
+
+A aba NF-e salva os parametros basicos (habilitacao, serie e proximo numero), mas a emissao NF-e ainda nao esta implementada: nao existe fluxo para criar/transmitir NF-e, endpoint NF-e no Local Bridge ou impressao DANFE. Nao habilite nem anuncie a emissao NF-e como pronta.
+
+NFC-e possui fluxo de documento pendente e endpoints de bridge, mas a autorizacao real continua condicionada a certificado/CSC, provedor fiscal e homologacao confirmada na SEFAZ.
+
 ## Credenciais
 
 - Senha do certificado e CSC sao enviados ao RPC.
