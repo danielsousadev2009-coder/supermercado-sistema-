@@ -91,7 +91,9 @@ function Dashboard() {
   useEffect(() => {
     if (!supabase) return
     void supabase.from('products').select('id', { count: 'exact', head: true }).eq('status', 'active').then(({ count }) => setActiveCount(count))
-    void supabase.from('products').select('id', { count: 'exact', head: true }).eq('status', 'active').lt('stock', 10).then(({ count }) => setLowCount(count))
+    void supabase.from('products').select('stock,minimum_stock').eq('status', 'active').then(({ data }) => {
+      setLowCount((data || []).filter(row => Number(row.stock) <= Number(row.minimum_stock)).length)
+    })
     void supabase.from('sales').select('total').eq('status', 'completed').then(({ data }) => {
       const rows = data || []
       const total = rows.reduce((sum, row) => sum + Number(row.total), 0)
@@ -192,12 +194,23 @@ function ProductModal({ product, close, onSaved }: { product: Product | null; cl
         origin: form.origin.trim() || null,
         tax_status: form.tax_status.trim() || null,
       }, { onConflict: 'product_id' })
-      if (!product && Number(form.stock) !== 0) {
+      const stockValue = Number(form.stock)
+      if (!product && stockValue !== 0) {
         await supabase.rpc('adjust_product_stock', {
           p_product_id: savedProductId,
-          p_quantity: Number(form.stock),
+          p_quantity: stockValue,
           p_reason: 'Estoque inicial',
         })
+      } else if (product) {
+        const difference = stockValue - Number(product.stock)
+        if (difference !== 0) {
+          const { error: adjustmentError } = await supabase.rpc('adjust_product_stock', {
+            p_product_id: savedProductId,
+            p_quantity: difference,
+            p_reason: 'Ajuste pelo cadastro',
+          })
+          if (adjustmentError) setError(adjustmentError.message)
+        }
       }
       onSaved()
       close()
@@ -219,7 +232,7 @@ function ProductModal({ product, close, onSaved }: { product: Product | null; cl
             <label>Unidade<select value={form.is_weighed ? 'KG' : form.unit} disabled={form.is_weighed} onChange={e => setForm({...form, unit:e.target.value})}><option value="UN">Unidade</option><option value="KG">Quilograma</option><option value="LT">Litro</option><option value="CX">Caixa</option></select></label>
             <label>Preço de custo<input type="number" min="0" step="0.01" value={form.cost_price} onChange={e => setForm({...form, cost_price:e.target.value})} /></label>
             <label>Preço de venda<input type="number" min="0" step="0.01" value={form.sale_price} onChange={e => setForm({...form, sale_price:e.target.value})} /></label>
-            <label>Estoque inicial<input type="number" min="0" step="0.001" value={form.stock} disabled={Boolean(product)} onChange={e => setForm({...form, stock:e.target.value})} /></label>
+            <label>{product ? 'Estoque atual' : 'Estoque inicial'}<input type="number" min="0" step="0.001" value={form.stock} onChange={e => setForm({...form, stock:e.target.value})} /></label>
             <label>Estoque mínimo<input type="number" min="0" step="0.001" value={form.minimum_stock} onChange={e => setForm({...form, minimum_stock:e.target.value})} /></label>
             <label>Status<select value={form.status} onChange={e => setForm({...form, status:e.target.value as 'active'|'inactive'})}><option value="active">Ativo</option><option value="inactive">Inativo</option></select></label>
             <label className="check-label wide"><input type="checkbox" checked={form.is_weighed} onChange={e => setForm({...form, is_weighed:e.target.checked})}/> Produto vendido por peso</label>
@@ -400,6 +413,7 @@ function PDV() {
       setCart([])
       setReceived('')
       setDiscount('0')
+      void supabase.from('products').select('*,categories(name),brands(name)').eq('status', 'active').order('name').then(({ data: updated }) => setProducts((updated || []) as Product[]))
     }
     setProcessing(false)
   }
@@ -454,14 +468,39 @@ function PDV() {
 function StockPage() {
   const [products, setProducts] = useState<Product[]>([])
   const [loading, setLoading] = useState(true)
-  useEffect(() => {
+  async function loadStock() {
     if (!supabase) return
-    void supabase.from('products').select('*,categories(name)').order('name').then(({ data }) => {
-      setProducts((data || []) as Product[])
-      setLoading(false)
-    })
+    setLoading(true)
+    const { data } = await supabase.from('products').select('*,categories(name)').order('name')
+    setProducts((data || []) as Product[])
+    setLoading(false)
+  }
+  useEffect(() => {
+    void loadStock()
   }, [])
-  return <><div className="title-row"><div><span className="title-icon"><Warehouse size={21}/></span><div><h1>Estoque</h1><p>Posição atual dos produtos</p></div></div></div><section className="panel report-panel"><table><thead><tr><th>Produto</th><th>Categoria</th><th>Estoque</th><th>Mínimo</th><th>Situação</th></tr></thead><tbody>{loading ? <tr><td colSpan={5}>Carregando...</td></tr> : products.map(product => <tr key={product.id}><td>{product.name}</td><td>{product.categories?.name || '-'}</td><td>{Number(product.stock).toLocaleString('pt-BR')}</td><td>{Number(product.minimum_stock).toLocaleString('pt-BR')}</td><td><span className={`status ${Number(product.stock) <= Number(product.minimum_stock) ? 'low' : 'active'}`}>{Number(product.stock) <= Number(product.minimum_stock) ? 'Baixo' : 'Normal'}</span></td></tr>)}</tbody></table>{!loading && products.length === 0 && <div className="table-empty">Nenhum produto cadastrado.</div>}</section></>
+  async function adjustStock(product: Product) {
+    if (!supabase) return
+    const raw = window.prompt(
+      `Novo estoque para "${product.name}". Digite o valor atual desejado.`,
+      String(product.stock),
+    )
+    if (raw === null || raw.trim() === '') return
+    const newStock = Number(raw)
+    if (!Number.isFinite(newStock) || newStock < 0) {
+      window.alert('Informe um estoque válido maior ou igual a zero.')
+      return
+    }
+    const difference = newStock - Number(product.stock)
+    if (difference === 0) return
+    const { error } = await supabase.rpc('adjust_product_stock', {
+      p_product_id: product.id,
+      p_quantity: difference,
+      p_reason: 'Ajuste manual de estoque',
+    })
+    if (error) window.alert(error.message)
+    else await loadStock()
+  }
+  return <><div className="title-row"><div><span className="title-icon"><Warehouse size={21}/></span><div><h1>Estoque</h1><p>Posição atual dos produtos</p></div></div><button className="period" onClick={()=>void loadStock()}><Settings size={14}/> Atualizar</button></div><section className="panel report-panel"><table><thead><tr><th>Produto</th><th>Categoria</th><th>Estoque</th><th>Mínimo</th><th>Situação</th><th>Ação</th></tr></thead><tbody>{loading ? <tr><td colSpan={6}>Carregando...</td></tr> : products.map(product => <tr key={product.id}><td>{product.name}</td><td>{product.categories?.name || '-'}</td><td>{Number(product.stock).toLocaleString('pt-BR')}</td><td>{Number(product.minimum_stock).toLocaleString('pt-BR')}</td><td><span className={`status ${Number(product.stock) <= Number(product.minimum_stock) ? 'low' : 'active'}`}>{Number(product.stock) <= Number(product.minimum_stock) ? 'Baixo' : 'Normal'}</span></td><td><button className="table-action" onClick={()=>void adjustStock(product)} title="Ajustar estoque"><Edit3 size={15}/></button></td></tr>)}</tbody></table>{!loading && products.length === 0 && <div className="table-empty">Nenhum produto cadastrado.</div>}</section></>
 }
 
 function ReportsPage() {
@@ -617,6 +656,11 @@ function ImportModal({ close }: { close: () => void }) {
       }
       const weighed = ['1','true','sim','s','kg'].includes(String(row.produto_pesavel || '').toLowerCase())
       const initialStock = Number(row.estoque_inicial || 0)
+      if (!Number.isFinite(initialStock) || initialStock < 0) {
+        failed++
+        setFailedRows(current => [...current, { row: failed, reason: 'Estoque inicial inválido' }])
+        continue
+      }
       const payload = {
         store_id: membership.store_id,
         name,
