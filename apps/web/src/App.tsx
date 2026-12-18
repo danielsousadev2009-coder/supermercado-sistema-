@@ -1011,24 +1011,24 @@ function validCpf(value: string) {
   return digit === Number(cpf[10])
 }
 
-function StoreSetup({ user, onCreated }: { user: User; onCreated: () => void }) {
+function StoreSetup({ user, onCreated, existingCompany }: { user: User; onCreated: () => void; existingCompany: Record<string, unknown> | null }) {
   const [form, setForm] = useState({
-    legalName: '',
-    tradeName: '',
-    cnpj: '',
-    responsibleName: user.user_metadata?.full_name || '',
-    responsibleCpf: '',
-    stateRegistration: '',
-    taxRegime: 'simples',
-    email: user.email || '',
-    phone: '',
-    postalCode: '',
-    street: '',
-    number: '',
-    complement: '',
-    neighborhood: '',
-    city: '',
-    stateCode: '',
+    legalName: String(existingCompany?.legal_name || ''),
+    tradeName: String(existingCompany?.trade_name || existingCompany?.name || ''),
+    cnpj: String(existingCompany?.cnpj || ''),
+    responsibleName: String(existingCompany?.responsible_name || user.user_metadata?.full_name || ''),
+    responsibleCpf: String(existingCompany?.responsible_cpf || ''),
+    stateRegistration: String(existingCompany?.state_registration || ''),
+    taxRegime: String(existingCompany?.tax_regime || 'simples'),
+    email: String(existingCompany?.email || user.email || ''),
+    phone: String(existingCompany?.phone || ''),
+    postalCode: String(existingCompany?.postal_code || ''),
+    street: String(existingCompany?.street || ''),
+    number: String(existingCompany?.number || ''),
+    complement: String(existingCompany?.complement || ''),
+    neighborhood: String(existingCompany?.neighborhood || ''),
+    city: String(existingCompany?.city || ''),
+    stateCode: String(existingCompany?.state_code || ''),
   })
   const [loading, setLoading] = useState(false)
   const [message, setMessage] = useState('')
@@ -1046,7 +1046,7 @@ function StoreSetup({ user, onCreated }: { user: User; onCreated: () => void }) 
     }
     setLoading(true)
     setMessage('')
-    const { error } = await supabase.rpc('create_company', {
+    const { error } = await supabase.rpc(existingCompany ? 'update_company' : 'create_company', {
       p_legal_name: form.legalName,
       p_trade_name: form.tradeName,
       p_cnpj: form.cnpj,
@@ -1073,7 +1073,7 @@ function StoreSetup({ user, onCreated }: { user: User; onCreated: () => void }) 
     <div className="auth-page">
       <form className="auth-card store-card" onSubmit={createStore}>
         <div className="auth-logo"><Logo /></div>
-        <h1>Cadastre sua empresa</h1>
+        <h1>{existingCompany ? 'Complete os dados da empresa' : 'Cadastre sua empresa'}</h1>
         <p>Conta: {user.email}</p>
         <div className="company-form-grid">
           <label>Razão social<input value={form.legalName} onChange={e => setForm({...form,legalName:e.target.value})} required /></label>
@@ -1094,7 +1094,7 @@ function StoreSetup({ user, onCreated }: { user: User; onCreated: () => void }) 
           <label>UF<input value={form.stateCode} maxLength={2} onChange={e => setForm({...form,stateCode:e.target.value.toUpperCase()})} /></label>
         </div>
         {message && <div className="auth-message">{message}</div>}
-        <button className="auth-submit" disabled={loading}>{loading ? 'Criando...' : 'Criar estabelecimento'}</button>
+        <button className="auth-submit" disabled={loading}>{loading ? 'Salvando...' : existingCompany ? 'Salvar dados da empresa' : 'Criar estabelecimento'}</button>
       </form>
     </div>
   )
@@ -1120,6 +1120,7 @@ export default function App() {
   const [loading, setLoading] = useState(true)
   const [hasStore, setHasStore] = useState(false)
   const [storeLoading, setStoreLoading] = useState(false)
+  const [existingCompany, setExistingCompany] = useState<Record<string, unknown> | null>(null)
 
   async function refreshStore(user: User) {
     if (!supabase) return
@@ -1129,7 +1130,18 @@ export default function App() {
       .select('store_id')
       .eq('user_id', user.id)
       .limit(1)
-    setHasStore(!error && Boolean(data && data.length > 0))
+    const hasMembership = !error && Boolean(data && data.length > 0)
+    setHasStore(hasMembership)
+    if (hasMembership && data?.[0]?.store_id) {
+      const { data: store } = await supabase
+        .from('stores')
+        .select('name,legal_name,trade_name,cnpj,responsible_name,responsible_cpf,state_registration,tax_regime,email,phone,postal_code,street,number,complement,neighborhood,city,state_code')
+        .eq('id', data[0].store_id)
+        .maybeSingle()
+      setExistingCompany(store?.cnpj ? null : (store as Record<string, unknown> | null))
+    } else {
+      setExistingCompany(null)
+    }
     setStoreLoading(false)
   }
 
@@ -1154,6 +1166,6 @@ export default function App() {
   if (!supabase) return <AuthScreen />
   if (loading || storeLoading) return <div className="auth-page"><div className="auth-loading">Carregando...</div></div>
   if (!session?.user) return <AuthScreen />
-  if (!hasStore) return <StoreSetup user={session.user} onCreated={() => void refreshStore(session.user)} />
+  if (!hasStore || existingCompany) return <StoreSetup user={session.user} existingCompany={existingCompany} onCreated={() => void refreshStore(session.user)} />
   return <AuthenticatedApp user={session.user} />
 }
