@@ -8,7 +8,9 @@ import {
 } from 'lucide-react'
 import type { Session, User } from '@supabase/supabase-js'
 import { supabase } from './lib/supabase'
-import * as XLSX from 'xlsx'
+import { readSheet } from 'read-excel-file/browser'
+import writeXlsxFile from 'write-excel-file/browser'
+import Papa from 'papaparse'
 import './App.css'
 
 type Page = 'Dashboard' | 'Produtos' | 'Estoque' | 'Vendas' | 'Relatórios' | 'Equipamentos' | 'Configurações' | 'Ajuda'
@@ -54,6 +56,10 @@ function Logo() {
 }
 
 function Sidebar({ page, setPage, user }: { page: Page; setPage: (page: Page) => void; user: User }) {
+  async function signOut() {
+    if (!supabase) return
+    await supabase.auth.signOut()
+  }
   return (
     <aside className="sidebar">
       <Logo />
@@ -64,11 +70,11 @@ function Sidebar({ page, setPage, user }: { page: Page; setPage: (page: Page) =>
           </button>
         ))}
       </nav>
-      <div className="profile">
+      <button className="profile" type="button" onClick={() => void signOut()} title="Sair do sistema">
         <div className="avatar">{(user.email || 'U').slice(0, 2).toUpperCase()}</div>
         <div><strong>{user.email}</strong><span>Administrador</span></div>
         <ChevronDown size={14} />
-      </div>
+      </button>
     </aside>
   )
 }
@@ -375,10 +381,30 @@ function PDV() {
   const change = payment === 'cash' ? Math.max(Number(received || 0) - total, 0) : 0
 
   function addProduct(product: Product) {
+    if (product.is_weighed) {
+      const raw = window.prompt(
+        `Informe o peso de "${product.name}" em quilogramas.`,
+        '',
+      )
+      if (raw === null || raw.trim() === '') return
+      const weight = Number(raw.replace(',', '.'))
+      if (!Number.isFinite(weight) || weight <= 0) {
+        window.alert('Informe um peso válido maior que zero.')
+        return
+      }
+      setCart(current => {
+        const existing = current.find(item => item.id === product.id)
+        if (existing) return current.map(item =>
+          item.id === product.id ? { ...item, quantity: weight } : item
+        )
+        return [...current, { ...product, quantity: weight }]
+      })
+      return
+    }
     setCart(current => {
       const existing = current.find(item => item.id === product.id)
-      if (existing) return current.map(item => item.id === product.id ? { ...item, quantity: item.quantity + (item.is_weighed ? 1 : 1) } : item)
-      return [...current, { ...product, quantity: product.is_weighed ? 0.850 : 1 }]
+      if (existing) return current.map(item => item.id === product.id ? { ...item, quantity: item.quantity + 1 } : item)
+      return [...current, { ...product, quantity: 1 }]
     })
   }
 
@@ -388,7 +414,7 @@ function PDV() {
 
   async function finalize() {
     if (!supabase || cart.length === 0) return
-    const paymentAmount = payment === 'cash' && received ? Number(received) : total
+    const paymentAmount = payment === 'cash' ? Number(received || 0) : total
     if (paymentAmount < total) {
       setMessage('Valor recebido insuficiente.')
       return
@@ -528,7 +554,7 @@ function ReportsPage() {
   return <><div className="title-row"><div><span className="title-icon"><BarChart3 size={21}/></span><div><h1>Relatórios</h1><p>Vendas realizadas</p></div></div><button className="period" onClick={exportSales}><Download size={14}/> Exportar CSV</button></div><section className="panel report-panel"><div className="report-summary"><span>Total vendido</span><strong>{total.toLocaleString('pt-BR',{style:'currency',currency:'BRL'})}</strong><small>{sales.length} venda(s)</small></div><table><thead><tr><th>Venda</th><th>Data</th><th>Total</th></tr></thead><tbody>{loading ? <tr><td colSpan={3}>Carregando...</td></tr> : sales.map(sale => <tr key={sale.id}><td>{sale.number}</td><td>{new Date(sale.created_at).toLocaleString('pt-BR')}</td><td>{Number(sale.total).toLocaleString('pt-BR',{style:'currency',currency:'BRL'})}</td></tr>)}</tbody></table>{!loading && sales.length === 0 && <div className="table-empty">Nenhuma venda encontrada.</div>}</section></>
 }
 
-function Placeholder({ page }: { page: Page }) {
+function Placeholder({ page, setPage }: { page: Page; setPage: (page: Page) => void }) {
   if (page === 'Ajuda') {
     return (
       <>
@@ -552,34 +578,35 @@ function Placeholder({ page }: { page: Page }) {
         <section className="panel settings-card">
           <span className="settings-icon"><Settings size={22}/></span>
           <div><h2>Dados da loja</h2><p>Nome, contato e endereço do estabelecimento.</p></div>
-          <button>Configurar</button>
+          <button disabled>Em breve</button>
         </section>
         <section className="panel settings-card">
           <span className="settings-icon"><Users size={22}/></span>
           <div><h2>Usuários e permissões</h2><p>Controle de administradores e operadores.</p></div>
-          <button>Configurar</button>
+          <button disabled>Em breve</button>
         </section>
         <section className="panel settings-card">
           <span className="settings-icon"><Printer size={22}/></span>
           <div><h2>Equipamentos</h2><p>Leitor, impressora e balança.</p></div>
-          <button onClick={() => {}}>Gerenciar</button>
+          <button onClick={() => setPage('Equipamentos')}>Gerenciar</button>
         </section>
         <section className="panel settings-card">
           <span className="settings-icon"><CreditCard size={22}/></span>
           <div><h2>Pagamentos</h2><p>Dinheiro, cartão e Pix.</p></div>
-          <button>Configurar</button>
+          <button disabled>Em breve</button>
         </section>
       </div>
     </>
   )
 }
 
-function downloadTemplate() {
+async function downloadTemplate() {
   const columns = ['codigo_barras','nome','descricao','marca','categoria','unidade','preco_custo','preco_venda','estoque_inicial','estoque_minimo','produto_pesavel','ncm','cest','cfop','cst_csosn']
-  const sheet = XLSX.utils.json_to_sheet([Object.fromEntries(columns.map(column => [column, '']))])
-  const workbook = XLSX.utils.book_new()
-  XLSX.utils.book_append_sheet(workbook, sheet, 'Produtos')
-  XLSX.writeFile(workbook, 'modelo_produtos.xlsx')
+  const xlsx = await writeXlsxFile(
+    [[...columns], ['7891000000001','Produto exemplo','','Marca','Categoria','UN','0','0','0','0','0','','','','']],
+    { sheet: 'Produtos', columns: columns.map(() => ({ width: 18 })) },
+  )
+  await xlsx.toFile('modelo_produtos.xlsx')
 }
 
 function ImportModal({ close }: { close: () => void }) {
@@ -603,10 +630,38 @@ function ImportModal({ close }: { close: () => void }) {
     setError('')
     setFilename(file.name)
     try {
-      const buffer = await file.arrayBuffer()
-      const workbook = XLSX.read(buffer, { type: 'array' })
-      const sheet = workbook.Sheets[workbook.SheetNames[0]]
-      setRows(XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' }))
+      if (/\.csv$/i.test(file.name)) {
+        const text = await file.text()
+        const parsed = Papa.parse<Record<string, unknown>>(text, {
+          header: true,
+          skipEmptyLines: true,
+          transformHeader: header => header.trim(),
+        })
+        if (parsed.errors.length > 0) {
+          setError(parsed.errors[0].message)
+          setRows([])
+          return
+        }
+        setRows(parsed.data)
+      } else {
+        const matrix = await readSheet(file, 0)
+        if (matrix.length === 0) {
+          setError('A planilha está vazia.')
+          setRows([])
+          return
+        }
+        const headers = matrix[0].map((value: unknown) => String(value ?? '').trim())
+        const parsedRows: Record<string, unknown>[] = []
+        for (const row of matrix.slice(1)) {
+          const record: Record<string, unknown> = {}
+          for (let index = 0; index < headers.length; index++) {
+            const header = headers[index]
+            if (header) record[header] = row[index] ?? ''
+          }
+          if (Object.values(record).some(value => String(value).trim() !== '')) parsedRows.push(record)
+        }
+        setRows(parsedRows)
+      }
     } catch {
       setError('Não foi possível ler a planilha.')
     }
@@ -792,7 +847,7 @@ function AuthenticatedApp({ user }: { user: User }) {
   else if (page === 'Estoque') content = <StockPage/>
   else if (page === 'Relatórios') content = <ReportsPage/>
   else if (page === 'Equipamentos') content = <Equipment/>
-  else content = <Placeholder page={page}/>
+  else content = <Placeholder page={page} setPage={setPage}/>
   return <div className="app"><Sidebar page={page} setPage={setPage} user={user}/><main><Header/><div className="content">{content}</div></main>{importOpen && <ImportModal close={()=>setImportOpen(false)}/>}</div>
 }
 
