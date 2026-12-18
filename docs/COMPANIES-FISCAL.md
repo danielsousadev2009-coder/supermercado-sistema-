@@ -65,3 +65,16 @@ Testes disponiveis sem credenciais fiscais:
 - Upload privado de certificado PFX/P12.
 
 Nao declarar SEFAZ/NFC-e aprovado sem comunicacao real em homologacao e evidencias de protocolo ou rejeicao.
+
+## NFC-e homologacao
+
+A migration `202612180007_nfce_homologation.sql` cria documentos fiscais pendentes por venda.
+
+Estados garantidos pela integracao atual:
+
+- `pending`: documento criado, aguardando transmissao
+- `not_signed`: assinatura ainda nao realizada
+- `not_transmitted`: nao enviado a SEFAZ
+- `authorized`, `rejected`, `cancelled` e `contingency`: somente apos implementacao e evidencias de transmissao
+
+A emissao continua bloqueada em producao.
