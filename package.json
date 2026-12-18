@@ -10,6 +10,9 @@
     "build": "npm run build --workspace=apps/web",
     "web:dev": "npm run dev --workspace=apps/web",
     "web:build": "npm run build --workspace=apps/web",
-    "bridge": "npm run dev --workspace=apps/local-bridge"
+    "bridge": "npm run start --workspace=apps/local-bridge",
+    "bridge:dev": "npm run dev --workspace=apps/local-bridge",
+    "bridge:install": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File apps/local-bridge/windows/install-startup.ps1",
+    "bridge:uninstall": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File apps/local-bridge/windows/uninstall-startup.ps1"
   }
 }
