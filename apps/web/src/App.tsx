@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import {
   BarChart3, Bell, ChevronDown, CircleCheck, CloudUpload, Download,
@@ -357,6 +357,8 @@ type CartItem = Product & { quantity: number }
 
 function PDV() {
   const [query, setQuery] = useState('')
+  const searchRef = useRef<HTMLInputElement>(null)
+  const firstQuantityRef = useRef<HTMLInputElement>(null)
   const [products, setProducts] = useState<Product[]>([])
   const [cart, setCart] = useState<CartItem[]>([])
   const [payment, setPayment] = useState<'cash'|'debit'|'credit'|'pix'>('cash')
@@ -481,15 +483,93 @@ function PDV() {
     win.document.close()
   }
 
+  useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.ctrlKey || event.altKey || event.metaKey) return
+      const key = event.key.toLowerCase()
+      if (key === 'f2') {
+        event.preventDefault()
+        firstQuantityRef.current?.focus()
+        firstQuantityRef.current?.select()
+      } else if (key === 'f3') {
+        event.preventDefault()
+        if (lastSaleId) void printReceipt()
+        else setMessage('Não há comprovante da última venda.')
+      } else if (key === 'f4') {
+        event.preventDefault()
+        void finalize()
+      } else if (key === 'f5') {
+        event.preventDefault()
+        setCart([])
+        setMessage('Itens da venda cancelados.')
+      } else if (key === 'f6') {
+        event.preventDefault()
+        setCart([])
+        setQuery('')
+        setReceived('')
+        setDiscount('0')
+        setMessage('Venda limpa. Pronto para uma nova venda.')
+      } else if (key === 'f7') {
+        event.preventDefault()
+        searchRef.current?.focus()
+        searchRef.current?.select()
+      } else if (key === 'f8') {
+        event.preventDefault()
+        setPayment('cash')
+      } else if (key === 'f9') {
+        event.preventDefault()
+        setPayment('pix')
+      } else if (key === 'f10') {
+        event.preventDefault()
+        setPayment('debit')
+      } else if (event.key === 'Enter' && document.activeElement === searchRef.current) {
+        const exact = filtered.find(product =>
+          (product.barcode || '') === query.trim() ||
+          product.name.toLowerCase() === query.trim().toLowerCase()
+        )
+        if (exact) {
+          event.preventDefault()
+          addProduct(exact)
+          setQuery('')
+        }
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [cart, discount, filtered, lastSaleId, payment, query, received])
+
   return (
     <><div className="title-row"><div><span className="title-icon"><CreditCard size={21}/></span><div><h1>PDV - Caixa 1</h1><p>Registro de vendas</p></div></div><span className="online"><i/> Caixa aberto</span></div>
     <div className="pdv-grid">
-      <section className="panel pdv-products"><div className="pdv-search"><Search size={16}/><input autoFocus value={query} onChange={e => setQuery(e.target.value)} placeholder="Buscar produto ou código de barras..." /></div><div className="pdv-product-list">{filtered.map(product => <button key={product.id} onClick={() => addProduct(product)}><span className="pdv-thumb">{product.is_weighed ? '⚖️' : '📦'}</span><span><strong>{product.name}</strong><small>{product.barcode || 'Sem código'} • Estoque {Number(product.stock).toLocaleString('pt-BR')}</small></span><b>{Number(product.sale_price).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}{product.is_weighed ? '/kg' : ''}</b></button>)}</div></section>
-      <section className="panel pdv-cart"><h2>Itens da venda</h2><div className="cart-list">{cart.length === 0 ? <div className="table-empty">Carrinho vazio</div> : cart.map(item => <div className="cart-row" key={item.id}><div><strong>{item.name}</strong><small>{Number(item.sale_price).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</small></div><input type="number" min={item.is_weighed ? '0.001' : '1'} step={item.is_weighed ? '0.001' : '1'} value={item.quantity} onChange={e => setQuantity(item.id, Number(e.target.value))}/><b>{(item.sale_price * item.quantity).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</b><button onClick={() => setCart(current => current.filter(product => product.id !== item.id))}><Trash2 size={14}/></button></div>)}</div>
+      <section className="panel pdv-products"><div className="pdv-search"><Search size={16}/><input ref={searchRef} autoFocus value={query} onChange={e => setQuery(e.target.value)} onKeyDown={event => {
+        if (event.key === 'Enter') {
+          const exact = filtered.find(product =>
+            (product.barcode || '') === query.trim() ||
+            product.name.toLowerCase() === query.trim().toLowerCase()
+          )
+          if (exact) {
+            event.preventDefault()
+            addProduct(exact)
+            setQuery('')
+          }
+        }
+      }} placeholder="Buscar produto ou código de barras..." /></div><div className="pdv-product-list">{filtered.map(product => <button key={product.id} onClick={() => addProduct(product)}><span className="pdv-thumb">{product.is_weighed ? '⚖️' : '📦'}</span><span><strong>{product.name}</strong><small>{product.barcode || 'Sem código'} • Estoque {Number(product.stock).toLocaleString('pt-BR')}</small></span><b>{Number(product.sale_price).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}{product.is_weighed ? '/kg' : ''}</b></button>)}</div></section>
+      <section className="panel pdv-cart"><h2>Itens da venda</h2><div className="cart-list">{cart.length === 0 ? <div className="table-empty">Carrinho vazio</div> : cart.map((item, index) => <div className="cart-row" key={item.id}><div><strong>{item.name}</strong><small>{Number(item.sale_price).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</small></div><input ref={index === 0 ? firstQuantityRef : undefined} type="number" min={item.is_weighed ? '0.001' : '1'} step={item.is_weighed ? '0.001' : '1'} value={item.quantity} onChange={e => setQuantity(item.id, Number(e.target.value))}/><b>{(item.sale_price * item.quantity).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</b><button onClick={() => setCart(current => current.filter(product => product.id !== item.id))}><Trash2 size={14}/></button></div>)}</div>
       <div className="cart-totals"><label>Desconto<input type="number" min="0" step="0.01" value={discount} onChange={e => setDiscount(e.target.value)}/></label><div><span>Subtotal</span><b>{subtotal.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</b></div><div className="total-row"><span>Total</span><strong>{total.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</strong></div></div>
       <div className="payment-options">{(['cash','debit','credit','pix'] as const).map(method => <button key={method} className={payment === method ? 'active' : ''} onClick={() => setPayment(method)}>{method === 'cash' ? 'Dinheiro' : method === 'debit' ? 'Débito' : method === 'credit' ? 'Crédito' : 'Pix'}</button>)}</div>
       {payment === 'cash' && <label className="cash-input">Valor recebido<input type="number" min="0" step="0.01" value={received} onChange={e => setReceived(e.target.value)}/><span>Troco: {change.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</span></label>}
       {message && <div className="auth-message">{message}</div>}<button className="checkout-button" disabled={processing || cart.length === 0} onClick={()=>void finalize()}>{processing ? 'Finalizando...' : 'Finalizar venda'}</button>{lastSaleId && <button className="receipt-button" onClick={printReceipt}><Printer size={14}/> Comprovante</button>}</section>
+    </div>
+    <div className="pdv-function-bar" aria-label="Atalhos do PDV">
+      <button onClick={()=>{firstQuantityRef.current?.focus();firstQuantityRef.current?.select()}}><b>F2</b><span>Alterar quantidade</span></button>
+      <button onClick={()=>setCart([])}><b>F5</b><span>Cancelar itens</span></button>
+      <button onClick={()=>{setCart([]);setReceived('');setDiscount('0');setMessage('Venda limpa.')}}><b>F6</b><span>Limpar venda</span></button>
+      <button onClick={()=>searchRef.current?.focus()}><b>F7</b><span>Pesquisar produto</span></button>
+      <button onClick={()=>setPayment('cash')}><b>F8</b><span>Dinheiro</span></button>
+      <button onClick={()=>setPayment('pix')}><b>F9</b><span>Pix</span></button>
+      <button onClick={()=>setPayment('debit')}><b>F10</b><span>Débito</span></button>
+      <button onClick={()=>{if(lastSaleId) void printReceipt();else setMessage('Não há comprovante.')}}><b>F3</b><span>Reimprimir</span></button>
+      <button className="finalize-key" onClick={()=>void finalize()}><b>F4</b><span>Finalizar venda</span></button>
     </div></>
   )
 }
