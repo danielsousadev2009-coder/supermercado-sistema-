@@ -498,6 +498,8 @@ function FiscalPage() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState('')
+  const [providerStatus, setProviderStatus] = useState<'blocked'|'configured'|'homologation_ready'|'homologation_tested'>('blocked')
+  const [bridgeFiscalStatus, setBridgeFiscalStatus] = useState<Record<string, unknown> | null>(null)
   const [hasCertificate, setHasCertificate] = useState(false)
   const [hasCsc, setHasCsc] = useState(false)
   const [documents, setDocuments] = useState<Array<{id:string;number:number;series:number;status:string;environment:string;created_at:string}>>([])
@@ -518,6 +520,23 @@ function FiscalPage() {
     municipalRegistration: '',
   })
   const [certificateFile, setCertificateFile] = useState<File | null>(null)
+
+  async function testFiscalConnection() {
+    setMessage('')
+    try {
+      const response = await fetch('http://127.0.0.1:8847/fiscal/nfce/authorize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ testOnly: true }),
+      })
+      const result = await response.json()
+      setProviderStatus('blocked')
+      setMessage(result.error || 'Conexão fiscal não autorizada.')
+    } catch {
+      setProviderStatus('blocked')
+      setMessage('Local Bridge fiscal indisponível.')
+    }
+  }
 
   useEffect(() => {
     if (!supabase) return
@@ -541,6 +560,7 @@ function FiscalPage() {
       if (fiscal) {
         setHasCertificate(Boolean(fiscal.certificate_path))
         setHasCsc(Boolean(fiscal.csc_secret_id))
+        setProviderStatus(fiscal.provider_status || 'blocked')
         setForm({
           environment: fiscal.environment || 'homologacao',
           nfeEnabled: Boolean(fiscal.nfe_enabled),
@@ -558,6 +578,10 @@ function FiscalPage() {
         })
       }
       setDocuments((fiscalDocuments || []) as Array<{id:string;number:number;series:number;status:string;environment:string;created_at:string}>)
+      void fetch('http://127.0.0.1:8847/fiscal/status')
+        .then(response => response.ok ? response.json() : Promise.reject())
+        .then((status: Record<string, unknown>) => setBridgeFiscalStatus(status))
+        .catch(() => setBridgeFiscalStatus({ status: 'bridge_offline' }))
       setLoading(false)
     }
     void load()
@@ -674,6 +698,14 @@ function FiscalPage() {
         {message && <div className="auth-message">{message}</div>}
         <button className="auth-submit fiscal-save" disabled={saving}>{saving ? 'Salvando...' : 'Salvar integração fiscal'}</button>
         <div className="fiscal-warning">Produção bloqueada. A emissão real depende de homologação, certificado válido, contingência, autorização fiscal e integração SEFAZ.</div>
+        <div className="fiscal-provider">
+          <div>
+            <strong>Conexão SEFAZ</strong>
+            <small>Status: {providerStatus === 'blocked' ? 'Bloqueada — credenciais pendentes' : providerStatus}</small>
+            {bridgeFiscalStatus?.status === 'bridge_offline' && <small>Local Bridge não está disponível neste computador.</small>}
+          </div>
+          <button type="button" onClick={() => void testFiscalConnection()}>Testar conexão fiscal</button>
+        </div>
         <div className="fiscal-documents">
           <h2>Documentos fiscais recentes</h2>
           {documents.length === 0 ? (

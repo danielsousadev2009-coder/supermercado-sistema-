@@ -66,6 +66,20 @@ Testes disponiveis sem credenciais fiscais:
 
 Nao declarar SEFAZ/NFC-e aprovado sem comunicacao real em homologacao e evidencias de protocolo ou rejeicao.
 
+## Estado atual da conexao SEFAZ
+
+A conexao esta bloqueada ate existirem:
+
+- certificado A1 valido
+- senha do certificado
+- CSC e identificador CSC
+- codigo municipal IBGE
+- autorizacao e ambiente da SEFAZ
+- implementacao da camada de emissao do fornecedor fiscal escolhido
+
+Os endpoints `/fiscal/status` e `/fiscal/nfce/authorize` do Local Bridge existem,
+mas o teste atual retorna 501 enquanto os dados externos nao estiverem configurados.
+
 ## NFC-e homologacao
 
 A migration `202612180007_nfce_homologation.sql` cria documentos fiscais pendentes por venda.

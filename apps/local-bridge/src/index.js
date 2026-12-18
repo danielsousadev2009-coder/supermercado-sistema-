@@ -117,6 +117,41 @@ app.post('/printer/receipt', async (req, res) => {
   }
 })
 
+app.get('/fiscal/status', (_req, res) => {
+  res.json({
+    status: 'blocked',
+    provider: 'not_configured',
+    environment: 'homologacao',
+    capabilities: {
+      nfce: false,
+      xml_generation: false,
+      digital_signature: false,
+      transmission: false,
+      authorization: false,
+      qr_code: false,
+      danfe: false,
+      cancellation: false,
+      contingency: false,
+    },
+  })
+})
+
+app.post('/fiscal/nfce/authorize', (_req, res) => {
+  res.status(501).json({
+    success: false,
+    status: 'blocked',
+    error: 'Integração fiscal não configurada',
+    missing: [
+      'modelo de certificado A1 válido',
+      'senha segura do certificado',
+      'CSC',
+      'identificador do CSC',
+      'código municipal IBGE',
+      'credenciais e homologação da SEFAZ',
+    ],
+  })
+})
+
 app.post('/equipment/test', (req, res) => {
   res.status(501).json({
     error: 'Equipamento não configurado',
