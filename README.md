@@ -36,6 +36,7 @@ Execute em ordem no SQL Editor:
 3. `supabase/migrations/202612170003_product_operations.sql`
 4. `supabase/migrations/202612170004_sales.sql`
 5. `supabase/migrations/202612180005_companies_fiscal.sql`
+6. `supabase/migrations/202612180006_existing_company_completion.sql`
 
 ## Equipamentos
 

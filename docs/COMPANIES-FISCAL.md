@@ -1,0 +1,67 @@
+# Empresas e integracao fiscal
+
+## Cadastro
+
+O cadastro usa o RPC `create_company` e vincula o primeiro usuario como proprietario.
+Campos obrigatorios:
+
+- Nome completo do responsavel
+- Razao social
+- Nome fantasia
+- CNPJ valido
+- Regime tributario
+
+CPF do responsavel, IE, telefone, endereco e demais dados sao opcionais ou exigidos conforme a realidade da empresa.
+
+Empresas existentes sao preservadas. Na entrada, o sistema solicita o cadastro/atualizacao do CNPJ usando `update_company`.
+
+## Configuracao fiscal
+
+A configuracao fica em `fiscal_configurations`, isolada por `store_id`.
+
+Campos:
+
+- Ambiente: homologacao ou producao
+- NF-e habilitada
+- NFC-e habilitada
+- Serie e numeracao NF-e
+- Serie e numeracao NFC-e
+- Identificador CSC
+- Certificado A1 PFX/P12
+
+## Credenciais
+
+- Senha do certificado e CSC sao enviados ao RPC.
+- Os valores devem ser guardados no Supabase Vault.
+- O banco nao deve armazenar senha ou CSC em texto plano.
+- Certificados ficam no bucket privado `fiscal-certificates`.
+- Somente o proprietario pode enviar ou alterar o certificado da empresa.
+
+O arquivo CSV/Migration nao deve conter senha, certificado ou chave privada.
+
+## SEFAZ
+
+A emissao real ainda depende de:
+
+- Certificado A1 valido e com senha que possa ser desbloqueada no ambiente local seguro.
+- Biblioteca fiscal homologada.
+- UF, codigo municipal e codigo da empresa.
+- XML e assinatura digital validados.
+- Integracao autorizada com o ambiente da SEFAZ.
+- QR Code/NFC-e.
+- Armazenamento do XML autorizado.
+- Cancelamento e contingencia.
+
+O sistema bloqueia `producao` no RPC fiscal e deve iniciar em `homologacao`.
+
+## Testes
+
+Testes disponiveis sem credenciais fiscais:
+
+- Validacao numerica de CNPJ e CPF.
+- Duplicidade de CNPJ por indice unico.
+- Isolamento por RLS.
+- Protecao dos RPCs por usuario autenticado.
+- Upload privado de certificado PFX/P12.
+
+Nao declarar SEFAZ/NFC-e aprovado sem comunicacao real em homologacao e evidencias de protocolo ou rejeicao.
