@@ -80,15 +80,6 @@ function Sidebar({ page, setPage, user }: { page: Page; setPage: (page: Page) =>
   )
 }
 
-function Header() {
-  return (
-    <header className="header">
-      <label className="global-search"><Search size={16} /><input placeholder="Buscar produtos, códigos ou funcionalidades..." /></label>
-      <div className="header-actions"><button className="icon-button"><Bell size={18} /><b>1</b></button><span className="online"><i /> Online</span><span className="window-dots">— <b>□</b> <b>×</b></span></div>
-    </header>
-  )
-}
-
 function Dashboard() {
   const [activeCount, setActiveCount] = useState<number | null>(null)
   const [lowCount, setLowCount] = useState<number | null>(null)
@@ -1274,7 +1265,7 @@ function AuthenticatedApp({ user }: { user: User }) {
   else if (page === 'Equipamentos') content = <Equipment/>
   else if (page === 'Integração Fiscal') content = <FiscalPage/>
   else content = <Placeholder page={page} setPage={setPage}/>
-  return <div className="app"><Sidebar page={page} setPage={setPage} user={user}/><main><Header/><div className="content">{content}</div></main>{importOpen && <ImportModal close={()=>setImportOpen(false)}/>}</div>
+  return <div className="app"><Sidebar page={page} setPage={setPage} user={user}/><main><div className="content">{content}</div></main>{importOpen && <ImportModal close={()=>setImportOpen(false)}/>}</div>
 }
 
 export default function App() {
