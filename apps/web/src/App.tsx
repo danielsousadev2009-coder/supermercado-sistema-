@@ -736,7 +736,51 @@ function FiscalPage() {
     }
     setCertificateFile(null)
     setForm(current => ({ ...current, csc: '', certificatePassword: '' }))
-    setMessage('Configuração fiscal salva em ambiente de homologação.')
+    setHasCertificate(form.nfceEnabled ? true : hasCertificate)
+    setMessage('Configuração fiscal salva. Testando conexão automática...')
+
+    if (form.nfceEnabled) {
+      try {
+        const bridgeResponse = await fetch('http://127.0.0.1:8847/fiscal/nfce/authorize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            testOnly: true,
+            uf: form.uf,
+            municipalityCode: form.municipalityCode,
+          }),
+        })
+        const bridgeResult = await bridgeResponse.json()
+        const status = bridgeResponse.ok ? 'homologation_ready' : 'blocked'
+        setProviderStatus(status)
+        await supabase.rpc('set_fiscal_provider_status', {
+          p_provider: 'open_source',
+          p_status: status,
+          p_status_message: bridgeResult.error || (status === 'homologation_ready'
+            ? 'Conexão fiscal preparada'
+            : 'Homologação pendente'),
+        })
+        setMessage(status === 'homologation_ready'
+          ? 'Configuração pronta para homologação.'
+          : `Configuração salva. ${bridgeResult.error || 'Homologação pendente.'}`)
+      } catch {
+        setProviderStatus('blocked')
+        await supabase.rpc('set_fiscal_provider_status', {
+          p_provider: 'open_source',
+          p_status: 'blocked',
+          p_status_message: 'Local Bridge fiscal indisponível',
+        })
+        setMessage('Configuração salva, mas o Local Bridge fiscal não está disponível.')
+      }
+    } else {
+      setProviderStatus('configured')
+      await supabase.rpc('set_fiscal_provider_status', {
+        p_provider: 'open_source',
+        p_status: 'configured',
+        p_status_message: 'Configuração NFC-e desativada',
+      })
+      setMessage('Configuração fiscal salva em ambiente de homologação.')
+    }
     setSaving(false)
   }
 

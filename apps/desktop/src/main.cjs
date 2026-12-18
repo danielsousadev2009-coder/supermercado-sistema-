@@ -6,11 +6,18 @@ const http = require('node:http')
 const os = require('node:os')
 const { promisify } = require('node:util')
 const { execFile } = require('node:child_process')
+const fiscal = require('./fiscal.cjs')
 
 let mainWindow = null
 let tray = null
 let bridgeServer = null
+let bridgeReconnectTimer = null
 const execFileAsync = promisify(execFile)
+let scalePort = null
+let scaleBuffer = ''
+let lastScaleWeight = null
+let scaleStable = false
+let scaleProcess = null
 
 function appResourcePath(relativePath) {
   return app.isPackaged
@@ -23,6 +30,7 @@ function stopBridge() {
     bridgeServer.close()
     bridgeServer = null
   }
+  if (bridgeReconnectTimer) clearTimeout(bridgeReconnectTimer)
 }
 
 async function listWindowsPrinters() {
@@ -103,6 +111,72 @@ function startBridge() {
       try { return sendJson(response, 200, { printers: await listWindowsPrinters() }) }
       catch (error) { return sendJson(response, 500, { error: error.message }) }
     }
+    if (request.method === 'GET' && url.pathname === '/scale/status') {
+      if (!scalePort) {
+        return sendJson(response, 200, { connected: false, port: null, stable: false, weight: null })
+      }
+      return sendJson(response, 200, {
+        connected: scalePort.isOpen,
+        port: scalePort.path || null,
+        stable: scaleStable,
+        weight: lastScaleWeight,
+      })
+    }
+    if (request.method === 'GET' && url.pathname === '/scale/ports') {
+      try {
+        if (process.platform !== 'win32') {
+          return sendJson(response, 200, { ports: [] })
+        }
+        const script = '[System.IO.Ports.SerialPort]::GetPortNames() | ConvertTo-Json -Compress'
+        const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true })
+        if (!stdout.trim()) return sendJson(response, 200, { ports: [] })
+        const parsed = JSON.parse(stdout)
+        const names = Array.isArray(parsed) ? parsed : [parsed]
+        return sendJson(response, 200, { ports: names.map(name => ({ path: name })) })
+      } catch (error) {
+        return sendJson(response, 501, { error: 'Não foi possível listar portas COM: ' + error.message })
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/scale/connect') {
+      try {
+        const body = await readJson(request)
+        if (!body.port) return sendJson(response, 400, { error: 'Porta COM obrigatória' })
+        if (scaleProcess) scaleProcess.kill()
+        scaleBuffer = ''
+        scaleStable = false
+        lastScaleWeight = null
+        if (process.platform !== 'win32') {
+          return sendJson(response, 501, { error: 'Balança disponível apenas no Windows' })
+        }
+        const baudRate = Number(body.baudRate || 9600)
+        const script = [
+          `$port = New-Object System.IO.Ports.SerialPort('${body.port.replaceAll("'", "''")}',${baudRate},'None',8,'One')`,
+          '$port.ReadTimeout=1000',
+          '$port.Open()',
+          'while($port.IsOpen){ try { $line=$port.ReadLine(); Write-Output $line } catch { } }',
+        ].join(';')
+        const { spawn } = require('node:child_process')
+        scaleProcess = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true })
+        scaleProcess.stdout.on('data', chunk => {
+          const line = chunk.toString('ascii')
+          const match = line.match(/[-+]?\d+[.,]\d+/)
+          if (!match) return
+          const value = Number(match[0].replace(',', '.'))
+          if (!Number.isFinite(value)) return
+          lastScaleWeight = value >= 100 ? value / 1000 : value
+          scaleStable = !/unstable|invalid|err/i.test(line)
+        })
+        scaleProcess.on('exit', () => {
+          scaleProcess = null
+          scalePort = null
+          scaleStable = false
+        })
+        scalePort = { isOpen: true, path: body.port }
+        return sendJson(response, 200, { connected: true, port: body.port })
+      } catch (error) {
+        return sendJson(response, 501, { error: error.message })
+      }
+    }
     if (request.method === 'POST' && url.pathname === '/printer/test') {
       try {
         const body = await readJson(request)
@@ -143,17 +217,28 @@ function startBridge() {
       })
     }
     if (request.method === 'POST' && url.pathname === '/fiscal/nfce/authorize') {
-      return sendJson(response, 501, {
-        success: false,
-        status: 'blocked',
-        error: 'Integração fiscal não configurada',
-      })
+      try {
+        const body = await readJson(request)
+        const result = fiscal.buildNfceXmlPlaceholder(body.sale)
+        return sendJson(response, 501, {
+          success: false,
+          status: 'blocked',
+          error: 'Integração fiscal não configurada',
+          details: result.reason,
+          missing: ['CSC', 'identificador CSC', 'credenciamento SEFAZ', 'autorização em homologação'],
+        })
+      } catch (error) {
+        return sendJson(response, 400, { success: false, error: error.message })
+      }
     }
     return sendJson(response, 404, { error: 'Endpoint não encontrado' })
   })
   bridgeServer.on('error', error => {
     console.error('[Local Bridge]', error)
     bridgeServer = null
+    if (!app.isQuitting) {
+      bridgeReconnectTimer = setTimeout(startBridge, 5000)
+    }
   })
   bridgeServer.listen(8847, '127.0.0.1', () => {
     console.log('Local Bridge iniciado em http://127.0.0.1:8847')
