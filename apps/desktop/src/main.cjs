@@ -176,6 +176,9 @@ function createWindow() {
   })
 
   const webIndex = appResourcePath('web/index.html')
+  mainWindow.webContents.on('did-fail-load', (_event, code, description, url) => {
+    console.error('[SuperMarket] Falha ao carregar interface:', code, description, url)
+  })
   if (app.isPackaged && fs.existsSync(webIndex)) {
     mainWindow.loadFile(webIndex)
   } else {
