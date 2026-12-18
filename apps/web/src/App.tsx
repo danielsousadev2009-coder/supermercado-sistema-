@@ -561,15 +561,15 @@ function PDV() {
       {message && <div className="auth-message">{message}</div>}<button className="checkout-button" disabled={processing || cart.length === 0} onClick={()=>void finalize()}>{processing ? 'Finalizando...' : 'Finalizar venda'}</button>{lastSaleId && <button className="receipt-button" onClick={printReceipt}><Printer size={14}/> Comprovante</button>}</section>
     </div>
     <div className="pdv-function-bar" aria-label="Atalhos do PDV">
-      <button onClick={()=>{firstQuantityRef.current?.focus();firstQuantityRef.current?.select()}}><b>F2</b><span>Alterar quantidade</span></button>
-      <button onClick={()=>setCart([])}><b>F5</b><span>Cancelar itens</span></button>
-      <button onClick={()=>{setCart([]);setReceived('');setDiscount('0');setMessage('Venda limpa.')}}><b>F6</b><span>Limpar venda</span></button>
-      <button onClick={()=>searchRef.current?.focus()}><b>F7</b><span>Pesquisar produto</span></button>
-      <button onClick={()=>setPayment('cash')}><b>F8</b><span>Dinheiro</span></button>
-      <button onClick={()=>setPayment('pix')}><b>F9</b><span>Pix</span></button>
-      <button onClick={()=>setPayment('debit')}><b>F10</b><span>Débito</span></button>
-      <button onClick={()=>{if(lastSaleId) void printReceipt();else setMessage('Não há comprovante.')}}><b>F3</b><span>Reimprimir</span></button>
-      <button className="finalize-key" onClick={()=>void finalize()}><b>F4</b><span>Finalizar venda</span></button>
+      <button title="F2 — Seleciona a quantidade do primeiro item" onClick={()=>{firstQuantityRef.current?.focus();firstQuantityRef.current?.select()}}><b>F2</b><span>Alterar quantidade</span></button>
+      <button title="F3 — Reimprime o último comprovante" onClick={()=>{if(lastSaleId) void printReceipt();else setMessage('Não há comprovante.')}}><b>F3</b><span>Reimprimir</span></button>
+      <button className="finalize-key" title="F4 — Finaliza a venda atual" onClick={()=>void finalize()}><b>F4</b><span>Finalizar venda</span></button>
+      <button title="F5 — Cancela todos os itens" onClick={()=>setCart([])}><b>F5</b><span>Cancelar itens</span></button>
+      <button title="F6 — Limpa venda, valor recebido e desconto" onClick={()=>{setCart([]);setReceived('');setDiscount('0');setMessage('Venda limpa.')}}><b>F6</b><span>Limpar venda</span></button>
+      <button title="F7 — Vai para a busca de produtos" onClick={()=>searchRef.current?.focus()}><b>F7</b><span>Pesquisar produto</span></button>
+      <button title="F8 — Seleciona pagamento em dinheiro" onClick={()=>setPayment('cash')}><b>F8</b><span>Dinheiro</span></button>
+      <button title="F9 — Seleciona pagamento por Pix" onClick={()=>setPayment('pix')}><b>F9</b><span>Pix</span></button>
+      <button title="F10 — Seleciona pagamento no cartão de débito" onClick={()=>setPayment('debit')}><b>F10</b><span>Débito</span></button>
     </div></>
   )
 }
