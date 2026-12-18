@@ -1,0 +1,252 @@
+const { app, BrowserWindow, Tray, Menu, shell, nativeImage } = require('electron')
+const path = require('node:path')
+const { spawn } = require('node:child_process')
+const fs = require('node:fs')
+const http = require('node:http')
+const os = require('node:os')
+const { promisify } = require('node:util')
+const { execFile } = require('node:child_process')
+
+let mainWindow = null
+let tray = null
+let bridgeServer = null
+const execFileAsync = promisify(execFile)
+
+function appResourcePath(relativePath) {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, relativePath)
+    : path.join(__dirname, '..', '..', relativePath)
+}
+
+function stopBridge() {
+  if (bridgeServer) {
+    bridgeServer.close()
+    bridgeServer = null
+  }
+}
+
+async function listWindowsPrinters() {
+  if (process.platform !== 'win32') return []
+  const script = `
+    Get-CimInstance Win32_Printer |
+      Select-Object Name,PortName,Default,DriverName |
+      ConvertTo-Json -Compress
+  `
+  const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true })
+  if (!stdout.trim()) return []
+  const parsed = JSON.parse(stdout)
+  return (Array.isArray(parsed) ? parsed : [parsed]).map(printer => ({
+    name: printer.Name,
+    port: printer.PortName,
+    default: Boolean(printer.Default),
+    driver: printer.DriverName,
+  }))
+}
+
+async function printWindowsText(printerName, text) {
+  if (process.platform !== 'win32') throw new Error('Impressão Epson disponível apenas no Windows')
+  const printers = await listWindowsPrinters()
+  const printer = printerName || printers.find(item =>
+    /epson|tm-|t20|t88|tmt|receipt/i.test(`${item.name} ${item.driver}`)
+  )?.name
+  if (!printer) throw new Error('Nenhuma impressora Epson encontrada no Windows')
+  const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'supermarket-print-'))
+  const file = path.join(tempDir, 'recibo.txt')
+  await fs.promises.writeFile(file, text, 'utf8')
+  const escapedPrinter = printer.replaceAll("'", "''")
+  const escapedFile = file.replaceAll("'", "''")
+  const script = `Get-Content -LiteralPath '${escapedFile}' -Raw | Out-Printer -Name '${escapedPrinter}'`
+  await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true })
+  await fs.promises.rm(tempDir, { recursive: true, force: true })
+  return printer
+}
+
+function readJson(request) {
+  return new Promise((resolve, reject) => {
+    let body = ''
+    request.on('data', chunk => {
+      body += chunk
+      if (body.length > 10 * 1024 * 1024) reject(new Error('Corpo muito grande'))
+    })
+    request.on('end', () => {
+      if (!body) return resolve({})
+      try { resolve(JSON.parse(body)) } catch (error) { reject(error) }
+    })
+    request.on('error', reject)
+  })
+}
+
+function sendJson(response, status, payload) {
+  response.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+  })
+  response.end(JSON.stringify(payload))
+}
+
+function startBridge() {
+  if (bridgeServer) return
+  bridgeServer = http.createServer(async (request, response) => {
+    if (request.method === 'OPTIONS') return sendJson(response, 204, {})
+    const url = new URL(request.url || '/', 'http://127.0.0.1')
+    if (request.method === 'GET' && url.pathname === '/health') {
+      return sendJson(response, 200, {
+        status: 'online',
+        version: '1.0.0',
+        printer: process.platform === 'win32' ? 'detectable' : 'unsupported_platform',
+        scale: 'not_detected',
+      })
+    }
+    if (request.method === 'GET' && url.pathname === '/printers') {
+      try { return sendJson(response, 200, { printers: await listWindowsPrinters() }) }
+      catch (error) { return sendJson(response, 500, { error: error.message }) }
+    }
+    if (request.method === 'POST' && url.pathname === '/printer/test') {
+      try {
+        const body = await readJson(request)
+        const printer = await printWindowsText(body.printerName, 'SUPERMARKET\r\nTeste de impressao\r\n')
+        return sendJson(response, 200, { success: true, printer })
+      } catch (error) {
+        return sendJson(response, 501, { success: false, error: error.message })
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/printer/receipt') {
+      try {
+        const body = await readJson(request)
+        const sale = body.sale || {}
+        const items = Array.isArray(sale.items) ? sale.items : []
+        const text = [
+          'SUPERMARKET',
+          sale.number ? `Venda: ${sale.number}` : 'Comprovante',
+          new Date().toLocaleString('pt-BR'),
+          '------------------------------------------------',
+          ...items.map(item => `${item.quantity} x ${item.name} - ${item.total}`),
+          '------------------------------------------------',
+          `TOTAL: ${sale.total || 'R$ 0,00'}`,
+          '',
+          '',
+        ].join('\r\n')
+        const printer = await printWindowsText(body.printerName, text)
+        return sendJson(response, 200, { success: true, printer })
+      } catch (error) {
+        return sendJson(response, 501, { success: false, error: error.message })
+      }
+    }
+    if (request.method === 'GET' && url.pathname === '/fiscal/status') {
+      return sendJson(response, 200, {
+        status: 'blocked',
+        provider: 'not_configured',
+        environment: 'homologacao',
+        capabilities: { nfce: false, xml_generation: false, digital_signature: false, transmission: false, authorization: false, qr_code: false, danfe: false, cancellation: false, contingency: false },
+      })
+    }
+    if (request.method === 'POST' && url.pathname === '/fiscal/nfce/authorize') {
+      return sendJson(response, 501, {
+        success: false,
+        status: 'blocked',
+        error: 'Integração fiscal não configurada',
+      })
+    }
+    return sendJson(response, 404, { error: 'Endpoint não encontrado' })
+  })
+  bridgeServer.on('error', error => {
+    console.error('[Local Bridge]', error)
+    bridgeServer = null
+  })
+  bridgeServer.listen(8847, '127.0.0.1', () => {
+    console.log('Local Bridge iniciado em http://127.0.0.1:8847')
+  })
+}
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1280,
+    height: 800,
+    minWidth: 1024,
+    minHeight: 700,
+    title: 'SuperMarket',
+    backgroundColor: '#f5f7f6',
+    autoHideMenuBar: true,
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+    },
+  })
+
+  const webIndex = appResourcePath('web/index.html')
+  if (app.isPackaged && fs.existsSync(webIndex)) {
+    mainWindow.loadFile(webIndex)
+  } else {
+    mainWindow.loadURL(process.env.SUPERMARKET_URL || 'https://supermercado-sistema.vercel.app')
+  }
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    shell.openExternal(url)
+    return { action: 'deny' }
+  })
+
+  mainWindow.on('close', event => {
+    if (!app.isQuitting) {
+      event.preventDefault()
+      mainWindow.hide()
+    }
+  })
+}
+
+function createTray() {
+  if (tray) return
+  const trayIcon = nativeImage.createFromDataURL(
+    'data:image/svg+xml;base64,' + Buffer.from(`
+      <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+        <rect width="64" height="64" rx="14" fill="#087c52"/>
+        <path d="M18 24h30l-4 20H22z" fill="none" stroke="#fff" stroke-width="4" stroke-linejoin="round"/>
+        <circle cx="25" cy="49" r="3" fill="#fff"/>
+        <circle cx="40" cy="49" r="3" fill="#fff"/>
+        <path d="M14 20h8M22 16v8" stroke="#fff" stroke-width="4" stroke-linecap="round"/>
+      </svg>
+    `).toString('base64')
+  )
+  tray = new Tray(trayIcon)
+  const menu = Menu.buildFromTemplate([
+    { label: 'Abrir SuperMarket', click: () => mainWindow?.show() },
+    { label: 'Reiniciar Local Bridge', click: startBridge },
+    { type: 'separator' },
+    {
+      label: 'Sair',
+      click: () => {
+        app.isQuitting = true
+        stopBridge()
+        app.quit()
+      },
+    },
+  ])
+  tray.setToolTip('SuperMarket')
+  tray.setContextMenu(menu)
+  tray.on('double-click', () => mainWindow?.show())
+}
+
+app.on('ready', () => {
+  if (process.platform === 'win32') {
+    app.setLoginItemSettings({
+      openAtLogin: true,
+      openAsHidden: true,
+      path: process.execPath,
+      args: ['--hidden'],
+    })
+  }
+  startBridge()
+  createWindow()
+  createTray()
+})
+
+app.on('activate', () => {
+  if (mainWindow) mainWindow.show()
+  else createWindow()
+})
+
+app.on('before-quit', () => {
+  app.isQuitting = true
+  stopBridge()
+})
