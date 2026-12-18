@@ -1,4 +1,8 @@
 const forge = require('node-forge')
+const {
+  validateCertificate,
+  createFiscalProvider,
+} = require('@adatechnology/fiscal-provider')
 
 function validateCertificateMetadata(certificateBuffer) {
   try {
@@ -32,4 +36,6 @@ function buildNfceXmlPlaceholder(sale) {
 module.exports = {
   validateCertificateMetadata,
   buildNfceXmlPlaceholder,
+  validateCertificate,
+  createFiscalProvider,
 }

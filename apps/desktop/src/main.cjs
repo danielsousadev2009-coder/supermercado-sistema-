@@ -18,6 +18,8 @@ let scaleBuffer = ''
 let lastScaleWeight = null
 let scaleStable = false
 let scaleProcess = null
+let fiscalProviderConfig = null
+let fiscalStatus = 'blocked'
 
 function appResourcePath(relativePath) {
   return app.isPackaged
@@ -210,23 +212,151 @@ function startBridge() {
     }
     if (request.method === 'GET' && url.pathname === '/fiscal/status') {
       return sendJson(response, 200, {
-        status: 'blocked',
+        status: fiscalStatus,
         provider: 'not_configured',
         environment: 'homologacao',
-        capabilities: { nfce: false, xml_generation: false, digital_signature: false, transmission: false, authorization: false, qr_code: false, danfe: false, cancellation: false, contingency: false },
+        capabilities: {
+          nfce: fiscalStatus === 'homologation_ready',
+          xml_generation: fiscalStatus === 'homologation_ready',
+          digital_signature: fiscalStatus === 'homologation_ready',
+          transmission: fiscalStatus === 'homologation_ready',
+          authorization: fiscalStatus === 'homologation_ready',
+          qr_code: fiscalStatus === 'homologation_ready',
+          danfe: fiscalStatus === 'homologation_ready',
+          cancellation: fiscalStatus === 'homologation_ready',
+          contingency: false,
+        },
       })
     }
     if (request.method === 'POST' && url.pathname === '/fiscal/nfce/authorize') {
       try {
         const body = await readJson(request)
-        const result = fiscal.buildNfceXmlPlaceholder(body.sale)
-        return sendJson(response, 501, {
-          success: false,
-          status: 'blocked',
-          error: 'Integração fiscal não configurada',
-          details: result.reason,
-          missing: ['CSC', 'identificador CSC', 'credenciamento SEFAZ', 'autorização em homologação'],
+        const required = ['cnpj', 'certificadoBase64', 'certificadoSenha', 'cscId', 'cscToken']
+        const missing = required.filter(field => !body[field])
+        if (missing.length) {
+          return sendJson(response, 501, {
+            success: false,
+            status: 'blocked',
+            error: 'Dados fiscais incompletos',
+            missing,
+          })
+        }
+        const validation = fiscal.validateCertificate(body.certificadoBase64, body.certificadoSenha)
+        if (!validation.valid) {
+          return sendJson(response, 400, {
+            success: false,
+            status: 'invalid_certificate',
+            error: 'Certificado A1 inválido',
+            details: validation.errors,
+          })
+        }
+        const config = {
+          model: 'nfce',
+          environment: 'homologacao',
+          cnpj: String(body.cnpj).replace(/\D/g, ''),
+          inscricaoEstadual: body.inscricaoEstadual || '',
+          razaoSocial: body.razaoSocial,
+          uf: body.uf,
+          municipio: body.municipio,
+          codigoMunicipio: body.codigoMunicipio,
+          cep: body.cep || '',
+          logradouro: body.logradouro || '',
+          numero: body.numero || '',
+          bairro: body.bairro || '',
+          complemento: body.complemento,
+          crt: body.crt || '1',
+          certificadoBase64: body.certificadoBase64,
+          certificadoSenha: body.certificadoSenha,
+          serie: String(body.serie || '1'),
+          numeroNf: Number(body.numeroNf || 1),
+          cscId: body.cscId,
+          cscToken: body.cscToken,
+        }
+        const provider = fiscal.createFiscalProvider(config)
+        const test = await provider.testConnection({ config })
+        if (!test.ok) {
+          return sendJson(response, 502, {
+            success: false,
+            status: 'rejected',
+            error: test.message,
+          })
+        }
+        fiscalProviderConfig = config
+        fiscalStatus = 'homologation_ready'
+        return sendJson(response, 200, {
+          success: true,
+          status: 'homologation_ready',
+          message: test.message,
         })
+      } catch (error) {
+        return sendJson(response, 400, { success: false, error: error.message })
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/fiscal/nfce/emit') {
+      try {
+        if (!fiscalProviderConfig) {
+          return sendJson(response, 409, {
+            success: false,
+            status: 'blocked',
+            error: 'Configure e teste a NFC-e em homologação antes de emitir',
+          })
+        }
+        const body = await readJson(request)
+        if (!body.sale || !Array.isArray(body.sale.items) || !body.sale.items.length) {
+          return sendJson(response, 400, { success: false, error: 'Venda sem itens' })
+        }
+        for (const item of body.sale.items) {
+          if (!item.ncm || !item.cfop || !item.cst) {
+            return sendJson(response, 400, {
+              success: false,
+              error: `Dados fiscais incompletos no produto: ${item.name || item.productId || 'sem nome'}`,
+            })
+          }
+        }
+        if (request.method === 'POST' && url.pathname === '/fiscal/nfce/cancel') {
+          try {
+            if (!fiscalProviderConfig) {
+              return sendJson(response, 409, { success: false, error: 'NFC-e não configurada' })
+            }
+            const body = await readJson(request)
+            if (!body.chaveAcesso || !body.protocolo || !body.justificativa) {
+              return sendJson(response, 400, { success: false, error: 'Chave, protocolo e justificativa são obrigatórios' })
+            }
+            if (body.justificativa.trim().length < 15) {
+              return sendJson(response, 400, { success: false, error: 'Justificativa deve ter ao menos 15 caracteres' })
+            }
+            const provider = fiscal.createFiscalProvider(fiscalProviderConfig)
+            const result = await provider.cancel({
+              chaveAcesso: body.chaveAcesso,
+              protocolo: body.protocolo,
+              justificativa: body.justificativa,
+              config: fiscalProviderConfig,
+            })
+            return sendJson(response, result.success ? 200 : 502, result)
+          } catch (error) {
+            return sendJson(response, 400, { success: false, error: error.message })
+          }
+        }
+        const provider = fiscal.createFiscalProvider(fiscalProviderConfig)
+        const result = await provider.emit({
+          referenceId: body.sale.id,
+          config: fiscalProviderConfig,
+          totalAmount: Number(body.sale.total),
+          discountAmount: Number(body.sale.discount || 0),
+          items: body.sale.items.map(item => ({
+            codigo: item.productId,
+            descricao: item.name,
+            ncm: item.ncm,
+            cfop: item.cfop,
+            cst: item.cst,
+            unidade: item.unit || 'UN',
+            quantidade: Number(item.quantity),
+            valorUnitario: Number(item.unitPrice),
+            valorTotal: Number(item.total),
+          })),
+          payments: body.sale.payments || [{ method: 'pix', amount: Number(body.sale.total) }],
+        })
+        return sendJson(response, result.success ? 200 : 502, result)
       } catch (error) {
         return sendJson(response, 400, { success: false, error: error.message })
       }

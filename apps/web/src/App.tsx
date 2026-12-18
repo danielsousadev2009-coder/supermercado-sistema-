@@ -363,7 +363,7 @@ function PDV() {
 
   useEffect(() => {
     if (!supabase) return
-    void supabase.from('products').select('*,categories(name),brands(name)').eq('status', 'active').order('name').then(({ data }) => setProducts((data || []) as Product[]))
+    void supabase.from('products').select('*,categories(name),brands(name),product_fiscal(ncm,cest,cfop,origin,tax_status)').eq('status', 'active').order('name').then(({ data }) => setProducts((data || []) as Product[]))
   }, [])
 
   const filtered = useMemo(() => products.filter(product =>
@@ -426,6 +426,57 @@ function PDV() {
       const { error: nfceError } = await supabase.rpc('create_pending_nfce', { p_sale_id: String(data) })
       if (nfceError) setMessage(`Venda finalizada, NFC-e pendente: ${nfceError.message}`)
       else setMessage(`Venda finalizada: ${total.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}`)
+      try {
+        const fiscalResponse = await fetch('http://127.0.0.1:8847/fiscal/nfce/emit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sale: {
+              id: String(data),
+              total,
+              discount: Number(discount || 0),
+              payments: [{ method: payment === 'cash' ? 'cash' : payment === 'pix' ? 'pix' : payment === 'credit' ? 'card_credit' : 'card_debit', amount: total }],
+              items: cart.map(item => ({
+                productId: item.id,
+                name: item.name,
+                quantity: item.quantity,
+                unit: item.unit,
+                unitPrice: Number(item.sale_price),
+                total: Number((item.sale_price * item.quantity).toFixed(2)),
+                ncm: item.product_fiscal?.ncm,
+                cfop: item.product_fiscal?.cfop,
+                cst: item.product_fiscal?.tax_status,
+              })),
+            },
+          }),
+        })
+        if (fiscalResponse.ok) {
+          const fiscalResult = await fiscalResponse.json()
+          await supabase
+            .from('fiscal_documents')
+            .update({
+              status: fiscalResult.success ? 'authorized' : 'rejected',
+              access_key: fiscalResult.chaveAcesso || null,
+              protocol: fiscalResult.protocolo || null,
+              qr_code: fiscalResult.qrCodeUrl || null,
+              xml_authorized: fiscalResult.xmlAutorizado || null,
+              xml_signature_status: fiscalResult.success ? 'signed' : 'pending',
+              sefaz_status: fiscalResult.errorCode || (fiscalResult.success ? 'authorized' : 'rejected'),
+              sefaz_message: fiscalResult.errorMessage || null,
+              transmitted_at: new Date().toISOString(),
+              authorized_at: fiscalResult.success ? new Date().toISOString() : null,
+            })
+            .eq('sale_id', String(data))
+          setMessage(fiscalResult.success
+            ? 'Venda finalizada e NFC-e autorizada.'
+            : `Venda finalizada. NFC-e rejeitada: ${fiscalResult.errorMessage || fiscalResult.errorHint || 'verifique os dados'}`)
+        } else {
+          const fiscalError = await fiscalResponse.json()
+          setMessage(`Venda finalizada. NFC-e não transmitida: ${fiscalError.error || fiscalError.details || 'configuração pendente'}`)
+        }
+      } catch {
+        setMessage('Venda finalizada. Conexão fiscal indisponível.')
+      }
       setLastSaleItems(cart.map(item => ({
         quantity: item.quantity,
         name: item.name,
@@ -435,7 +486,7 @@ function PDV() {
       setCart([])
       setReceived('')
       setDiscount('0')
-      void supabase.from('products').select('*,categories(name),brands(name)').eq('status', 'active').order('name').then(({ data: updated }) => setProducts((updated || []) as Product[]))
+      void supabase.from('products').select('*,categories(name),brands(name),product_fiscal(ncm,cest,cfop,origin,tax_status)').eq('status', 'active').order('name').then(({ data: updated }) => setProducts((updated || []) as Product[]))
     }
     setProcessing(false)
   }
@@ -572,9 +623,23 @@ function FiscalPage() {
   const [providerStatus, setProviderStatus] = useState<'blocked'|'configured'|'homologation_ready'|'homologation_tested'>('blocked')
   const [bridgeFiscalStatus, setBridgeFiscalStatus] = useState<Record<string, unknown> | null>(null)
   const [hasCertificate, setHasCertificate] = useState(false)
+  const [certificatePath, setCertificatePath] = useState('')
   const [hasCsc, setHasCsc] = useState(false)
-  const [documents, setDocuments] = useState<Array<{id:string;number:number;series:number;status:string;environment:string;created_at:string}>>([])
-  const [company, setCompany] = useState<{ trade_name:string; legal_name:string; cnpj:string; state_registration:string|null; tax_regime:string|null } | null>(null)
+  const [documents, setDocuments] = useState<Array<{id:string;number:number;series:number;status:string;environment:string;created_at:string;access_key:string|null;protocol:string|null}>>([])
+  const [company, setCompany] = useState<{
+    trade_name:string
+    legal_name:string
+    cnpj:string
+    state_registration:string|null
+    tax_regime:string|null
+    cep:string|null
+    street:string|null
+    number:string|null
+    complement:string|null
+    neighborhood:string|null
+    city:string|null
+    state_code:string|null
+  } | null>(null)
   const [form, setForm] = useState({
     environment: 'homologacao',
     nfeEnabled: false,
@@ -588,9 +653,49 @@ function FiscalPage() {
     certificatePassword: '',
     uf: 'MA',
     municipalityCode: '',
+    municipalityName: 'Açailândia',
     municipalRegistration: '',
   })
   const [certificateFile, setCertificateFile] = useState<File | null>(null)
+
+  async function cancelFiscalDocument(document: typeof documents[number]) {
+    if (!document.access_key || !document.protocol) {
+      setMessage('Documento não possui chave ou protocolo de autorização.')
+      return
+    }
+    const justification = window.prompt('Justificativa do cancelamento (mínimo 15 caracteres):')
+    if (!justification || justification.trim().length < 15) {
+      setMessage('Justificativa inválida.')
+      return
+    }
+    try {
+      const response = await fetch('http://127.0.0.1:8847/fiscal/nfce/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chaveAcesso: document.access_key,
+          protocolo: document.protocol,
+          justificativa: justification.trim(),
+        }),
+      })
+      const result = await response.json()
+      if (!response.ok) {
+        setMessage(result.error || 'Cancelamento rejeitado.')
+        return
+      }
+      await supabase?.from('fiscal_documents')
+        .update({
+          status: 'cancelled',
+          cancelled_at: new Date().toISOString(),
+          sefaz_status: 'cancelled',
+          sefaz_message: result.errorMessage || 'Cancelamento autorizado',
+        })
+        .eq('id', document.id)
+      setMessage('Cancelamento fiscal enviado e registrado.')
+    } catch {
+      setMessage('Local Bridge indisponível para cancelar o documento.')
+    }
+  }
 
   async function testFiscalConnection() {
     setMessage('')
@@ -619,17 +724,18 @@ function FiscalPage() {
         return
       }
       const [{ data: store }, { data: fiscal }] = await Promise.all([
-        supabase!.from('stores').select('trade_name,legal_name,cnpj,state_registration,tax_regime').eq('id', membership.store_id).maybeSingle(),
+        supabase!.from('stores').select('trade_name,legal_name,cnpj,state_registration,tax_regime,cep,street,number,complement,neighborhood,city,state_code').eq('id', membership.store_id).maybeSingle(),
         supabase!.from('fiscal_configurations').select('*').eq('store_id', membership.store_id).maybeSingle(),
       ])
       const { data: fiscalDocuments } = await supabase!
         .from('fiscal_documents')
-        .select('id,number,series,status,environment,created_at')
+        .select('id,number,series,status,environment,created_at,access_key,protocol')
         .order('created_at', { ascending: false })
         .limit(10)
       setCompany(store as typeof company)
       if (fiscal) {
         setHasCertificate(Boolean(fiscal.certificate_path))
+        setCertificatePath(fiscal.certificate_path || '')
         setHasCsc(Boolean(fiscal.csc_secret_id))
         setProviderStatus(fiscal.provider_status || 'blocked')
         setForm({
@@ -645,10 +751,11 @@ function FiscalPage() {
           certificatePassword: '',
           uf: fiscal.uf || 'MA',
           municipalityCode: fiscal.ibge_municipality_code || '',
+          municipalityName: store?.city || 'Açailândia',
           municipalRegistration: fiscal.municipal_registration || '',
         })
       }
-      setDocuments((fiscalDocuments || []) as Array<{id:string;number:number;series:number;status:string;environment:string;created_at:string}>)
+      setDocuments((fiscalDocuments || []) as Array<{id:string;number:number;series:number;status:string;environment:string;created_at:string;access_key:string|null;protocol:string|null}>)
       void fetch('http://127.0.0.1:8847/fiscal/status')
         .then(response => response.ok ? response.json() : Promise.reject())
         .then((status: Record<string, unknown>) => setBridgeFiscalStatus(status))
@@ -734,6 +841,7 @@ function FiscalPage() {
         return
       }
     }
+    const selectedCertificate = certificateFile
     setCertificateFile(null)
     setForm(current => ({ ...current, csc: '', certificatePassword: '' }))
     setHasCertificate(form.nfceEnabled ? true : hasCertificate)
@@ -741,13 +849,40 @@ function FiscalPage() {
 
     if (form.nfceEnabled) {
       try {
+        let certificateBase64 = ''
+        if (selectedCertificate) {
+          certificateBase64 = arrayBufferToBase64(await selectedCertificate.arrayBuffer())
+        } else if (certificatePath) {
+          const { data: certificateBlob, error: downloadError } = await supabase.storage
+            .from('fiscal-certificates')
+            .download(certificatePath)
+          if (downloadError) throw new Error(downloadError.message)
+          if (certificateBlob) certificateBase64 = arrayBufferToBase64(await certificateBlob.arrayBuffer())
+        }
         const bridgeResponse = await fetch('http://127.0.0.1:8847/fiscal/nfce/authorize', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             testOnly: true,
+            cnpj: company?.cnpj,
+            certificadoBase64: certificateBase64,
+            certificadoSenha: form.certificatePassword,
+            cscId: form.cscId,
+            cscToken: form.csc,
+            inscricaoEstadual: company?.state_registration || '',
+            razaoSocial: company?.legal_name || company?.trade_name,
             uf: form.uf,
             municipalityCode: form.municipalityCode,
+            municipio: form.municipalityName,
+            codigoMunicipio: form.municipalityCode,
+            cep: company?.cep || '',
+            logradouro: company?.street || '',
+            numero: company?.number || '',
+            bairro: company?.neighborhood || '',
+            complemento: company?.complement || '',
+            crt: company?.tax_regime === 'real' || company?.tax_regime === 'presumido' ? '3' : '1',
+            serie: form.nfceSeries,
+            numeroNf: form.nfceNextNumber,
           }),
         })
         const bridgeResult = await bridgeResponse.json()
@@ -798,6 +933,7 @@ function FiscalPage() {
           <label>Ambiente<select value={form.environment} onChange={e => setForm({...form,environment:e.target.value})}><option value="homologacao">Homologação</option><option value="producao" disabled>Produção (bloqueada)</option></select></label>
           <label>UF<input value={form.uf} maxLength={2} onChange={e => setForm({...form,uf:e.target.value.toUpperCase()})} placeholder="MA" /></label>
           <label>Código IBGE do município<input value={form.municipalityCode} onChange={e => setForm({...form,municipalityCode:onlyDigits(e.target.value)})} placeholder="7 dígitos" maxLength={7} /></label>
+          <label>Nome do município<input value={form.municipalityName} onChange={e => setForm({...form,municipalityName:e.target.value})} placeholder="Ex.: Açailândia" /></label>
           <label>Inscrição municipal<input value={form.municipalRegistration} onChange={e => setForm({...form,municipalRegistration:e.target.value})} /></label>
           <label>Identificador CSC<input value={form.cscId} onChange={e => setForm({...form,cscId:e.target.value})} placeholder="Ex.: 000001" /></label>
           <label>CSC<input type="password" value={form.csc} onChange={e => setForm({...form,csc:e.target.value})} placeholder="Deixe vazio para manter" /></label>
@@ -827,13 +963,14 @@ function FiscalPage() {
             <p>Nenhum documento fiscal gerado.</p>
           ) : (
             <table>
-              <thead><tr><th>Documento</th><th>Série/Número</th><th>Ambiente</th><th>Status</th></tr></thead>
+              <thead><tr><th>Documento</th><th>Série/Número</th><th>Ambiente</th><th>Status</th><th>Ação</th></tr></thead>
               <tbody>{documents.map(document => (
                 <tr key={document.id}>
                   <td>NFC-e</td>
                   <td>{document.series}/{document.number}</td>
                   <td>{document.environment}</td>
                   <td>{document.status}</td>
+                  <td>{document.status === 'authorized' ? <button type="button" onClick={() => void cancelFiscalDocument(document)}>Cancelar</button> : '-'}</td>
                 </tr>
               ))}</tbody>
             </table>
@@ -1206,6 +1343,16 @@ function validCpf(value: string) {
   digit = (sum * 10) % 11
   if (digit >= 10) digit = 0
   return digit === Number(cpf[10])
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer) {
+  const bytes = new Uint8Array(buffer)
+  let binary = ''
+  const chunkSize = 0x8000
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize))
+  }
+  return btoa(binary)
 }
 
 function StoreSetup({ user, onCreated, existingCompany }: { user: User; onCreated: () => void; existingCompany: Record<string, unknown> | null }) {
