@@ -963,8 +963,13 @@ function PDV() {
   const [message, setMessage] = useState('')
   const [processing, setProcessing] = useState(false)
   const [lastSaleId, setLastSaleId] = useState('')
-  const [lastSaleItems, setLastSaleItems] = useState<Array<{quantity:number;name:string;total:string}>>([])
+  const [lastSaleItems, setLastSaleItems] = useState<Array<{quantity:number;name:string;total:string;barcode:string|null;unit:string;unitPrice:number}>>([])
   const [lastSaleTotal, setLastSaleTotal] = useState('')
+  const [lastSaleSubtotal, setLastSaleSubtotal] = useState('')
+  const [lastSaleDiscount, setLastSaleDiscount] = useState(0)
+  const [lastSalePayment, setLastSalePayment] = useState('')
+  const [storeName, setStoreName] = useState('SuperMarket')
+  const [operatorName, setOperatorName] = useState('Operador')
 
   useEffect(() => {
     if (!supabase) return
@@ -976,6 +981,14 @@ function PDV() {
       setCustomers((customerResult.data || []) as Customer[])
       if (productResult.error) setMessage(productResult.error.message)
       else if (customerResult.error) setMessage(customerResult.error.message)
+    })
+    void supabase.auth.getUser().then(({ data }) => {
+      setOperatorName(String(data.user?.user_metadata?.full_name || data.user?.email || 'Operador'))
+    })
+    void supabase.rpc('current_store_id').then(async ({ data: storeId }) => {
+      if (!storeId) return
+      const { data } = await supabase!.from('stores').select('trade_name,legal_name').eq('id', storeId).maybeSingle()
+      if (data) setStoreName(String(data.trade_name || data.legal_name || 'SuperMarket'))
     })
   }, [])
 
@@ -1098,8 +1111,14 @@ function PDV() {
         quantity: item.quantity,
         name: item.name,
         total: (item.sale_price * item.quantity).toLocaleString('pt-BR', { style:'currency', currency:'BRL' }),
+        barcode: item.barcode,
+        unit: item.unit,
+        unitPrice: Number(item.sale_price),
       })))
       setLastSaleTotal(total.toLocaleString('pt-BR', { style:'currency', currency:'BRL' }))
+      setLastSaleSubtotal(subtotal.toLocaleString('pt-BR', { style:'currency', currency:'BRL' }))
+      setLastSaleDiscount(Number(discount || 0))
+      setLastSalePayment(({ cash: 'DINHEIRO', debit: 'DÉBITO', credit: 'CRÉDITO', pix: 'PIX', store_credit: 'FIADO' })[payment])
       setCart([])
       setReceived('')
       setDiscount('0')
@@ -1123,6 +1142,56 @@ function PDV() {
 
   async function printReceipt() {
     if (!lastSaleId) return
+    const saleNumber = lastSaleId.slice(0, 8).toUpperCase()
+    const lineWidth = 32
+    const separator = '-'.repeat(lineWidth)
+    const wrapLine = (value: string) => {
+      const words = value.trim().split(/\s+/)
+      const lines: string[] = []
+      let line = ''
+      for (const word of words) {
+        if (line && line.length + word.length + 1 > lineWidth) {
+          lines.push(line)
+          line = ''
+        }
+        line = line ? `${line} ${word}` : word
+        while (line.length > lineWidth) {
+          lines.push(line.slice(0, lineWidth))
+          line = line.slice(lineWidth)
+        }
+      }
+      if (line || lines.length === 0) lines.push(line)
+      return lines
+    }
+    const amountLine = (label: string, value: string) => {
+      const prefix = `${label}:`
+      if (prefix.length + value.length >= lineWidth) return wrapLine(`${prefix} ${value}`)
+      return [`${prefix}${' '.repeat(lineWidth - prefix.length - value.length)}${value}`]
+    }
+    const receiptText = [
+      ...wrapLine(storeName.toUpperCase()),
+      ...wrapLine('COMPROVANTE DE VENDA').map(line =>
+        line.padStart(Math.floor((lineWidth + line.length) / 2)).padEnd(lineWidth)
+      ),
+      `Venda: ${saleNumber}`,
+      new Date().toLocaleString('pt-BR'),
+      separator,
+      ...lastSaleItems.flatMap((item, index) => [
+        ...wrapLine(`${index + 1}. ${item.name}`),
+        ...(item.barcode ? wrapLine(`Cód.: ${item.barcode}`) : []),
+        ...wrapLine(`${item.quantity.toLocaleString('pt-BR')} ${item.unit} x ${item.unitPrice.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}`),
+        ...wrapLine(`Valor: ${item.total}`),
+      ]),
+      separator,
+      ...amountLine('SUBTOTAL', lastSaleSubtotal),
+      ...(lastSaleDiscount > 0 ? amountLine('DESCONTO', lastSaleDiscount.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })) : []),
+      ...amountLine('TOTAL', lastSaleTotal),
+      ...wrapLine(`PAGAMENTO: ${lastSalePayment}`),
+      ...wrapLine(`OPERADOR: ${operatorName}`),
+      ...wrapLine('DOCUMENTO FISCAL: NÃO TRANSMITIDO'),
+      '',
+      '',
+    ].join('\r\n')
     try {
       const response = await bridgeFetch('/printer/receipt', {
         method: 'POST',
@@ -1130,9 +1199,7 @@ function PDV() {
         body: JSON.stringify({
           printerName: localStorage.getItem('selected_printer') || undefined,
           sale: {
-            number: lastSaleId.slice(0, 8).toUpperCase(),
-            total: lastSaleTotal,
-            items: lastSaleItems,
+            receiptText,
           },
         }),
       })
@@ -1143,17 +1210,18 @@ function PDV() {
     } catch {
       // Fallback opens the browser print dialog.
     }
-    const lines = [
-      'SUPERMARKET',
-      'COMPROVANTE NAO FISCAL',
-      `Venda: ${lastSaleId.slice(0, 8).toUpperCase()}`,
-      ...lastSaleItems.map(item => `${item.quantity} x ${item.name} - ${item.total}`),
-      `TOTAL: ${lastSaleTotal}`,
-    ]
     const win = window.open('', '_blank', 'width=420,height=600')
-    if (!win) return
-    win.document.write(`<html><head><title>Comprovante</title></head><body style="font-family:monospace;padding:20px">${lines.map(line => `<div>${line}</div>`).join('')}</body></html>`)
+    if (!win) {
+      setMessage('Impressão bloqueada pelo navegador. Permita a janela de impressão e tente novamente.')
+      return
+    }
+    win.document.write('<html><head><title>Comprovante de venda</title><style>@page{size:58mm auto;margin:0}html,body{width:58mm;margin:0;padding:0}body{font-family:monospace}pre{box-sizing:border-box;width:58mm;padding:2mm;margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:10px;line-height:1.25}</style></head><body></body></html>')
+    const receipt = win.document.createElement('pre')
+    receipt.textContent = receiptText
+    win.document.body.appendChild(receipt)
     win.document.close()
+    win.focus()
+    win.print()
   }
 
   useEffect(() => {
@@ -1695,14 +1763,14 @@ function FiscalPage() {
     if (!supabase) return
     async function load() {
       setLoading(true)
-      const { data: membership } = await supabase!.from('store_members').select('store_id').limit(1).maybeSingle()
-      if (!membership) {
+      const { data: storeId, error: storeError } = await supabase!.rpc('current_store_id')
+      if (storeError || !storeId) {
         setLoading(false)
         return
       }
       const [{ data: store }, { data: fiscal }] = await Promise.all([
-        supabase!.from('stores').select('trade_name,legal_name,cnpj,state_registration,tax_regime,cep:postal_code,street,number,complement,neighborhood,city,state_code').eq('id', membership.store_id).maybeSingle(),
-        supabase!.from('fiscal_configurations').select('*').eq('store_id', membership.store_id).maybeSingle(),
+        supabase!.from('stores').select('trade_name,legal_name,cnpj,state_registration,tax_regime,cep:postal_code,street,number,complement,neighborhood,city,state_code').eq('id', storeId).maybeSingle(),
+        supabase!.from('fiscal_configurations').select('*').eq('store_id', storeId).maybeSingle(),
       ])
       const { data: fiscalDocuments } = await supabase!
         .from('fiscal_documents')
@@ -1712,7 +1780,7 @@ function FiscalPage() {
       const [dfeStateResult, incomingDocumentsResult] = await Promise.all([
         supabase!.from('fiscal_dfe_sync_state')
           .select('last_nsu,max_nsu,has_more,last_synced_at')
-          .eq('store_id', membership.store_id)
+          .eq('store_id', storeId)
           .eq('environment', 'homologacao')
           .maybeSingle(),
         supabase!.from('incoming_fiscal_documents')
@@ -1767,47 +1835,69 @@ function FiscalPage() {
     if (!supabase) return
     setSaving(true)
     setMessage('')
-    const { data: membership } = await supabase.from('store_members').select('store_id').limit(1).maybeSingle()
-    if (!membership) {
+    const { data: storeId, error: storeError } = await supabase.rpc('current_store_id')
+    if (storeError || !storeId) {
       setMessage('Estabelecimento não encontrado.')
       setSaving(false)
       return
     }
-    if (form.nfceEnabled && (!form.cscId.trim() || (!form.csc.trim() && !hasCsc))) {
+    if (fiscalTab === 'nfce' && form.nfceEnabled && (!form.cscId.trim() || (!form.csc.trim() && !hasCsc))) {
       setMessage('NFC-e exige CSC e identificador do CSC.')
       setSaving(false)
       return
     }
-    if (form.nfceEnabled && (!form.uf.trim() || !/^\d{7}$/.test(form.municipalityCode.trim()))) {
+    if (fiscalTab === 'nfce' && form.nfceEnabled && (!form.uf.trim() || !/^\d{7}$/.test(form.municipalityCode.trim()))) {
       setMessage('NFC-e exige UF e código municipal IBGE com 7 dígitos.')
       setSaving(false)
       return
     }
-    if (form.nfceEnabled && !hasCertificate && !certificateFile) {
-      setMessage('NFC-e exige certificado A1 PFX/P12.')
+    if (fiscalTab === 'nfce' && form.nfceEnabled && !hasCertificate && !certificateFile) {
+      setMessage(`${fiscalTab === 'nfce' ? 'NFC-e' : 'NF-e'} exige certificado A1 PFX/P12.`)
       setSaving(false)
       return
     }
-
-    const { error } = await supabase.rpc('save_nfce_configuration', {
-      p_environment: form.environment,
-      p_enabled: form.nfceEnabled,
-      p_uf: form.uf,
-      p_ibge_municipality_code: form.municipalityCode,
-      p_municipal_registration: form.municipalRegistration,
-      p_series: Number(form.nfceSeries),
-      p_next_number: Number(form.nfceNextNumber),
-      p_csc_id: form.cscId || null,
-      p_csc: form.csc || null,
-      p_certificate_password: form.certificatePassword || null,
-    })
+    if (certificateFile && !/\.(pfx|p12)$/i.test(certificateFile.name)) {
+      setMessage('O certificado deve estar no formato A1 PFX ou P12.')
+      setSaving(false)
+      return
+    }
+    if (certificateFile && certificateFile.size > 2 * 1024 * 1024) {
+      setMessage('O certificado excede 2 MB.')
+      setSaving(false)
+      return
+    }
+    const { error } = fiscalTab === 'nfce'
+      ? await supabase.rpc('save_nfce_configuration', {
+          p_environment: form.environment,
+          p_enabled: form.nfceEnabled,
+          p_uf: form.uf,
+          p_ibge_municipality_code: form.municipalityCode,
+          p_municipal_registration: form.municipalRegistration,
+          p_nfce_series: Number(form.nfceSeries),
+          p_nfce_next_number: Number(form.nfceNextNumber),
+          p_csc_id: form.cscId || null,
+          p_csc: form.csc || null,
+          p_certificate_password: form.certificatePassword || null,
+        })
+      : await supabase.rpc('save_fiscal_configuration', {
+          p_environment: form.environment,
+          p_nfe_enabled: false,
+          p_nfce_enabled: form.nfceEnabled,
+          p_nfe_series: Number(form.nfeSeries),
+          p_nfe_next_number: Number(form.nfeNextNumber),
+          p_nfce_series: Number(form.nfceSeries),
+          p_nfce_next_number: Number(form.nfceNextNumber),
+          p_csc: form.csc || null,
+          p_csc_id: form.cscId || null,
+          p_certificate_password: form.certificatePassword || null,
+        })
     if (error) {
       setMessage(error.message)
       setSaving(false)
       return
     }
     try {
-      await uploadCertificateIfSelected(membership.store_id)
+      await uploadCertificateIfSelected(storeId)
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Não foi possível salvar o certificado.')
       setSaving(false)
@@ -1819,7 +1909,8 @@ function FiscalPage() {
     if (selectedCertificate) setHasCertificate(true)
     setMessage('Configuração fiscal salva. Testando conexão automática...')
 
-    if (form.nfceEnabled) {
+    if (fiscalTab === 'nfce' && form.nfceEnabled) {
+      setMessage('Configuração salva. Testando conexão automática...')
       try {
         let certificateBase64 = ''
         if (selectedCertificate) {
@@ -1879,14 +1970,16 @@ function FiscalPage() {
         })
         setMessage('Configuração salva, mas o Local Bridge fiscal não está disponível.')
       }
-    } else {
+    } else if (fiscalTab === 'nfce') {
       setProviderStatus('configured')
       await supabase.rpc('set_fiscal_provider_status', {
         p_provider: 'open_source',
         p_status: 'configured',
         p_status_message: 'Configuração NFC-e desativada',
       })
-      setMessage('Configuração fiscal salva em ambiente de homologação.')
+      setMessage('Configuração NFC-e salva em ambiente de homologação.')
+    } else {
+      setMessage('Configuração NF-e salva em ambiente de homologação.')
     }
     setSaving(false)
   }
@@ -2008,7 +2101,7 @@ function FiscalPage() {
         <div className="fiscal-warning">Produção bloqueada até concluir e validar a homologação.</div>
         <div className="fiscal-provider">
           <div>
-            <strong>Conexão SEFAZ</strong>
+            <strong>Conexão SEFAZ — NFC-e</strong>
             <small>Status: {providerStatus === 'blocked' ? 'Bloqueada — credenciais pendentes' : providerStatus}</small>
             {bridgeFiscalStatus?.status === 'bridge_offline' && <small>Local Bridge não está disponível neste computador.</small>}
           </div>

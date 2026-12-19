@@ -112,22 +112,22 @@ create policy "store members view stores" on public.stores for select
   using (exists (select 1 from public.store_members m where m.store_id = id and m.user_id = auth.uid()));
 
 create policy "store members view categories" on public.categories for select
-  using (exists (select 1 from public.store_members m where m.store_id = categories.store_id and m.user_id = auth.uid()));
+  using (exists (select 1 from public.store_members m where m.store_id = store_id and m.user_id = auth.uid()));
 create policy "store managers manage categories" on public.categories for all
-  using (exists (select 1 from public.store_members m where m.store_id = categories.store_id and m.user_id = auth.uid() and m.role in ('owner','manager')))
-  with check (exists (select 1 from public.store_members m where m.store_id = categories.store_id and m.user_id = auth.uid() and m.role in ('owner','manager')));
+  using (exists (select 1 from public.store_members m where m.store_id = store_id and m.user_id = auth.uid() and m.role in ('owner','manager')))
+  with check (exists (select 1 from public.store_members m where m.store_id = store_id and m.user_id = auth.uid() and m.role in ('owner','manager')));
 
 create policy "store members view brands" on public.brands for select
-  using (exists (select 1 from public.store_members m where m.store_id = brands.store_id and m.user_id = auth.uid()));
+  using (exists (select 1 from public.store_members m where m.store_id = store_id and m.user_id = auth.uid()));
 create policy "store managers manage brands" on public.brands for all
-  using (exists (select 1 from public.store_members m where m.store_id = brands.store_id and m.user_id = auth.uid() and m.role in ('owner','manager')))
-  with check (exists (select 1 from public.store_members m where m.store_id = brands.store_id and m.user_id = auth.uid() and m.role in ('owner','manager')));
+  using (exists (select 1 from public.store_members m where m.store_id = store_id and m.user_id = auth.uid() and m.role in ('owner','manager')))
+  with check (exists (select 1 from public.store_members m where m.store_id = store_id and m.user_id = auth.uid() and m.role in ('owner','manager')));
 
 create policy "store members view products" on public.products for select
-  using (exists (select 1 from public.store_members m where m.store_id = products.store_id and m.user_id = auth.uid()));
+  using (exists (select 1 from public.store_members m where m.store_id = store_id and m.user_id = auth.uid()));
 create policy "store members manage products" on public.products for all
-  using (exists (select 1 from public.store_members m where m.store_id = products.store_id and m.user_id = auth.uid() and m.role in ('owner','manager')))
-  with check (exists (select 1 from public.store_members m where m.store_id = products.store_id and m.user_id = auth.uid() and m.role in ('owner','manager')));
+  using (exists (select 1 from public.store_members m where m.store_id = store_id and m.user_id = auth.uid()))
+  with check (exists (select 1 from public.store_members m where m.store_id = store_id and m.user_id = auth.uid()));
 
 create policy "store members view fiscal" on public.product_fiscal for select
   using (exists (select 1 from public.products p join public.store_members m on m.store_id = p.store_id where p.id = product_id and m.user_id = auth.uid()));

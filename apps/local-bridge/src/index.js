@@ -99,7 +99,9 @@ app.post('/printer/receipt', async (req, res) => {
   try {
     const sale = req.body?.sale || {}
     const items = Array.isArray(sale.items) ? sale.items : []
-    const text = [
+    const text = typeof sale.receiptText === 'string' && sale.receiptText.trim()
+      ? sale.receiptText
+      : [
       'SUPERMARKET',
       'COMPROVANTE NAO FISCAL',
       sale.number ? `Venda: ${sale.number}` : 'Comprovante',
