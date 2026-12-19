@@ -101,6 +101,7 @@ app.post('/printer/receipt', async (req, res) => {
     const items = Array.isArray(sale.items) ? sale.items : []
     const text = [
       'SUPERMARKET',
+      'COMPROVANTE NAO FISCAL',
       sale.number ? `Venda: ${sale.number}` : 'Comprovante',
       new Date().toLocaleString('pt-BR'),
       '------------------------------------------------',
@@ -123,6 +124,16 @@ app.get('/fiscal/status', (_req, res) => {
     provider: 'not_configured',
     environment: 'homologacao',
     capabilities: {
+      nfe: false,
+      nfe_status_service: false,
+      nfe_emission: false,
+      nfe_blockers: [
+        'O gerador NF-e instalado fixa CST 07 para PIS/COFINS e zera os totais de ICMS.',
+        'O cadastro de produtos não modela todos os dados tributários por item para NF-e.',
+        'O cadastro atual de clientes guarda apenas nome e telefone; dados fiscais do destinatário ainda não estão implementados.',
+        'Consulta de status da SEFAZ não valida a autorização de um XML NF-e.',
+        'O provider direciona MA ao SVRS por fallback; essa rota ainda precisa de conferência em fonte oficial atualizada.',
+      ],
       nfce: false,
       xml_generation: false,
       digital_signature: false,
@@ -133,6 +144,33 @@ app.get('/fiscal/status', (_req, res) => {
       cancellation: false,
       contingency: false,
     },
+  })
+})
+
+app.post('/fiscal/nfe/test-connection', (_req, res) => {
+  res.status(501).json({
+    success: false,
+    status: 'blocked',
+    error: 'O teste com certificado A1 requer o aplicativo SuperMarket Desktop.',
+    emissionEnabled: false,
+  })
+})
+
+app.post('/fiscal/nfe/authorize', (_req, res) => {
+  res.status(501).json({
+    success: false,
+    status: 'blocked',
+    model: '55',
+    error: 'Emissão de NF-e 55 bloqueada: o gerador fiscal atual produz tributação incompleta. Nenhuma nota foi transmitida.',
+  })
+})
+
+app.post('/fiscal/nfe/emit', (_req, res) => {
+  res.status(501).json({
+    success: false,
+    status: 'blocked',
+    model: '55',
+    error: 'Emissão de NF-e 55 bloqueada: o gerador fiscal atual produz tributação incompleta. Nenhuma nota foi transmitida.',
   })
 })
 

@@ -4,7 +4,7 @@ import {
   BarChart3, Bell, ChevronDown, CircleCheck, CloudUpload, Download,
   Edit3, Filter, Home, Package, Printer, Scale, Search, Settings,
   ShoppingCart, Trash2, TrendingUp, Warehouse, Plus, ScanLine,
-  X, Users, CreditCard, Monitor, ChevronRight,
+  X, Users, CreditCard, Monitor, ChevronRight, Building2, Receipt, Wallet,
 } from 'lucide-react'
 import type { Session, User } from '@supabase/supabase-js'
 import { supabase } from './lib/supabase'
@@ -13,13 +13,30 @@ import writeXlsxFile from 'write-excel-file/browser'
 import Papa from 'papaparse'
 import './App.css'
 
-type Page = 'Dashboard' | 'Produtos' | 'Estoque' | 'Vendas' | 'Relatórios' | 'Equipamentos' | 'Configurações' | 'Integração Fiscal' | 'Ajuda'
+type Page = 'Dashboard' | 'Produtos' | 'Fornecedores' | 'Compras' | 'Estoque' | 'Vendas' | 'Financeiro' | 'Relatórios' | 'Equipamentos' | 'Configurações' | 'Integração Fiscal' | 'Ajuda'
+
+declare global {
+  interface Window {
+    supermarketBridgeToken?: string
+  }
+}
+
+function bridgeFetch(path: string, init: RequestInit = {}) {
+  const headers = new Headers(init.headers)
+  if (window.supermarketBridgeToken) {
+    headers.set('X-Supermarket-Bridge-Token', window.supermarketBridgeToken)
+  }
+  return fetch(`http://127.0.0.1:8847${path}`, { ...init, headers })
+}
 
 const navItems: { label: Page; icon: typeof Home }[] = [
   { label: 'Dashboard', icon: Home },
   { label: 'Produtos', icon: Package },
+  { label: 'Fornecedores', icon: Building2 },
+  { label: 'Compras', icon: Receipt },
   { label: 'Estoque', icon: Warehouse },
   { label: 'Vendas', icon: CreditCard },
+  { label: 'Financeiro', icon: Wallet },
   { label: 'Relatórios', icon: BarChart3 },
   { label: 'Equipamentos', icon: Printer },
   { label: 'Configurações', icon: Settings },
@@ -33,6 +50,7 @@ type Product = {
   name: string
   description: string | null
   barcode: string | null
+  image_url: string | null
   unit: string
   cost_price: number
   sale_price: number
@@ -44,7 +62,18 @@ type Product = {
   brand_id: string | null
   categories?: { name: string } | null
   brands?: { name: string } | null
-  product_fiscal?: { ncm:string|null;cest:string|null;cfop:string|null;origin:string|null;tax_status:string|null } | null
+  product_fiscal?: { ncm:string|null;cest:string|null;cfop:string|null;origin:string|null;tax_status:string|null;tax_rate:number|null } | null
+}
+
+function ProductThumbnail({ imageUrl, isWeighed = false }: { imageUrl: string | null; isWeighed?: boolean }) {
+  const [imageFailed, setImageFailed] = useState(false)
+  return (
+    <span className="product-thumbnail" aria-hidden="true">
+      {imageUrl && !imageFailed
+        ? <img src={imageUrl} alt="" loading="lazy" onError={() => setImageFailed(true)} />
+        : isWeighed ? '⚖️' : <Package size={18} />}
+    </span>
+  )
 }
 
 function Logo() {
@@ -133,87 +162,129 @@ function ProductModal({ product, close, onSaved }: { product: Product | null; cl
     minimum_stock: String(product?.minimum_stock ?? 0),
     is_weighed: product?.is_weighed || false,
     status: product?.status || 'active',
-    ncm: product?.product_fiscal?.ncm || '',
-    cest: product?.product_fiscal?.cest || '',
-    cfop: product?.product_fiscal?.cfop || '',
+    ncm: onlyDigits(product?.product_fiscal?.ncm || ''),
+    cest: onlyDigits(product?.product_fiscal?.cest || ''),
+    cfop: onlyDigits(product?.product_fiscal?.cfop || ''),
     origin: product?.product_fiscal?.origin || '',
     tax_status: product?.product_fiscal?.tax_status || '',
+    tax_rate: product?.product_fiscal?.tax_rate == null ? '' : String(product.product_fiscal.tax_rate),
   })
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [savedProductId, setSavedProductId] = useState<string | null>(null)
 
   async function save(event: FormEvent) {
     event.preventDefault()
     if (!supabase) return
     setSaving(true)
     setError('')
-    const { data: membership } = await supabase.from('store_members').select('store_id').limit(1).maybeSingle()
-    if (!membership) {
-      setError('Estabelecimento não encontrado.')
-      setSaving(false)
-      return
-    }
-    const storeId = membership.store_id
-    let categoryId = product?.category_id || null
-    let brandId = product?.brand_id || null
-    if (form.category.trim()) {
-      const { data: category } = await supabase.from('categories').upsert({ store_id: storeId, name: form.category.trim() }, { onConflict: 'store_id,name' }).select('id').single()
-      categoryId = category?.id || categoryId
-    }
-    if (form.brand.trim()) {
-      const { data: brand } = await supabase.from('brands').upsert({ store_id: storeId, name: form.brand.trim() }, { onConflict: 'store_id,name' }).select('id').single()
-      brandId = brand?.id || brandId
-    }
-    const payload = {
-      store_id: storeId,
-      name: form.name.trim(),
-      description: form.description.trim() || null,
-      barcode: form.barcode.trim() || null,
-      category_id: categoryId,
-      brand_id: brandId,
-      unit: form.is_weighed ? 'KG' : form.unit,
-      cost_price: Number(form.cost_price),
-      sale_price: Number(form.sale_price),
-      minimum_stock: Number(form.minimum_stock),
-      is_weighed: form.is_weighed,
-      status: form.status,
-    }
-    const result = product
-      ? await supabase.from('products').update(payload).eq('id', product.id).select('id').single()
-      : await supabase.from('products').insert({ ...payload, stock: 0 }).select('id').single()
-    if (result.error) setError(result.error.message)
-    else {
-      const savedProductId = result.data.id
-      await supabase.from('product_fiscal').upsert({
-        product_id: savedProductId,
+    try {
+      if (form.ncm && !/^\d{8}$/.test(form.ncm)) throw new Error('NCM deve conter 8 dígitos.')
+      if (form.cest && !/^\d{7}$/.test(form.cest)) throw new Error('CEST deve conter 7 dígitos.')
+      if (form.cfop && !/^\d{4}$/.test(form.cfop)) throw new Error('CFOP deve conter 4 dígitos.')
+      if (form.origin && !/^[0-8]$/.test(form.origin)) throw new Error('Selecione um código de origem válido.')
+      if (form.tax_status && !/^\d{2,3}$/.test(form.tax_status)) {
+        throw new Error('CST/CSOSN deve conter 2 ou 3 dígitos.')
+      }
+      const { data: membership, error: membershipError } = await supabase.from('store_members').select('store_id,role').limit(1).maybeSingle()
+      if (membershipError) throw new Error(membershipError.message)
+      if (!membership) throw new Error('Estabelecimento não encontrado.')
+      if (!['owner', 'manager'].includes(membership.role)) {
+        throw new Error('Somente proprietários e gerentes podem cadastrar ou alterar produtos.')
+      }
+
+      const storeId = membership.store_id
+      const taxRate = form.tax_rate.trim() ? Number(form.tax_rate.replace(',', '.')) : null
+      if (taxRate !== null && (!Number.isFinite(taxRate) || taxRate < 0 || taxRate > 100)) {
+        throw new Error('A alíquota aproximada deve estar entre 0 e 100%.')
+      }
+      let categoryId = product?.category_id || null
+      let brandId = product?.brand_id || null
+      if (form.category.trim()) {
+        const { data: category, error: categoryError } = await supabase.from('categories')
+          .upsert({ store_id: storeId, name: form.category.trim() }, { onConflict: 'store_id,name' })
+          .select('id').single()
+        if (categoryError) throw new Error(categoryError.message)
+        categoryId = category.id
+      }
+      if (form.brand.trim()) {
+        const { data: brand, error: brandError } = await supabase.from('brands')
+          .upsert({ store_id: storeId, name: form.brand.trim() }, { onConflict: 'store_id,name' })
+          .select('id').single()
+        if (brandError) throw new Error(brandError.message)
+        brandId = brand.id
+      }
+      const payload = {
+        store_id: storeId,
+        name: form.name.trim(),
+        description: form.description.trim() || null,
+        barcode: form.barcode.trim() || null,
+        category_id: categoryId,
+        brand_id: brandId,
+        unit: form.is_weighed ? 'KG' : form.unit,
+        cost_price: Number(form.cost_price),
+        sale_price: Number(form.sale_price),
+        minimum_stock: Number(form.minimum_stock),
+        is_weighed: form.is_weighed,
+        status: form.status,
+      }
+      const existingProductId = product?.id || savedProductId
+      const result = existingProductId
+        ? await supabase.from('products').update(payload).eq('id', existingProductId).select('id').single()
+        : await supabase.from('products').insert(payload).select('id').single()
+      if (result.error) throw new Error(result.error.message)
+
+      const productId = result.data.id
+      setSavedProductId(productId)
+      const { error: fiscalError } = await supabase.from('product_fiscal').upsert({
+        product_id: productId,
         ncm: form.ncm.trim() || null,
         cest: form.cest.trim() || null,
         cfop: form.cfop.trim() || null,
         origin: form.origin.trim() || null,
         tax_status: form.tax_status.trim() || null,
+        tax_rate: taxRate,
       }, { onConflict: 'product_id' })
+      if (fiscalError) {
+        onSaved()
+        setError(`Produto salvo, mas os dados fiscais não foram salvos: ${fiscalError.message}`)
+        return
+      }
+
       const stockValue = Number(form.stock)
       if (!product && stockValue !== 0) {
-        await supabase.rpc('adjust_product_stock', {
-          p_product_id: savedProductId,
+        const { error: adjustmentError } = await supabase.rpc('adjust_product_stock', {
+          p_product_id: productId,
           p_quantity: stockValue,
           p_reason: 'Estoque inicial',
         })
+        if (adjustmentError) {
+          onSaved()
+          setError(`Produto salvo, mas o estoque inicial não foi ajustado: ${adjustmentError.message}`)
+          return
+        }
       } else if (product) {
         const difference = stockValue - Number(product.stock)
         if (difference !== 0) {
           const { error: adjustmentError } = await supabase.rpc('adjust_product_stock', {
-            p_product_id: savedProductId,
+            p_product_id: productId,
             p_quantity: difference,
             p_reason: 'Ajuste pelo cadastro',
           })
-          if (adjustmentError) setError(adjustmentError.message)
+          if (adjustmentError) {
+            onSaved()
+            setError(`Produto salvo, mas o estoque não foi ajustado: ${adjustmentError.message}`)
+            return
+          }
         }
       }
       onSaved()
       close()
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : 'Não foi possível salvar o produto.')
+    } finally {
+      setSaving(false)
     }
-    setSaving(false)
   }
 
   return (
@@ -235,11 +306,32 @@ function ProductModal({ product, close, onSaved }: { product: Product | null; cl
             <label>Status<select value={form.status} onChange={e => setForm({...form, status:e.target.value as 'active'|'inactive'})}><option value="active">Ativo</option><option value="inactive">Inativo</option></select></label>
             <label className="check-label wide"><input type="checkbox" checked={form.is_weighed} onChange={e => setForm({...form, is_weighed:e.target.checked})}/> Produto vendido por peso</label>
             <label className="wide">Descrição<textarea value={form.description} onChange={e => setForm({...form, description:e.target.value})}/></label>
-            <label>NCM<input value={form.ncm} onChange={e => setForm({...form,ncm:e.target.value})}/></label>
-            <label>CEST<input value={form.cest} onChange={e => setForm({...form,cest:e.target.value})}/></label>
-            <label>CFOP<input value={form.cfop} onChange={e => setForm({...form,cfop:e.target.value})}/></label>
-            <label>Origem<input value={form.origin} onChange={e => setForm({...form,origin:e.target.value})}/></label>
-            <label className="wide">Situação tributária<input value={form.tax_status} onChange={e => setForm({...form,tax_status:e.target.value})}/></label>
+            <fieldset className="product-fiscal-fields wide">
+              <legend>Dados fiscais do produto</legend>
+              <p>Preencha uma vez no cadastro; o PDV reutiliza esses dados nas vendas. Confirme os códigos com a contabilidade. Produtos sem perfil fiscal completo não poderão ser emitidos.</p>
+              <div className="form-grid">
+                <label>NCM<input value={form.ncm} maxLength={8} onChange={e => setForm({...form,ncm:onlyDigits(e.target.value)})} placeholder="8 dígitos" /></label>
+                <label>CEST<input value={form.cest} maxLength={7} onChange={e => setForm({...form,cest:onlyDigits(e.target.value)})} placeholder="7 dígitos, se aplicável" /></label>
+                <label>CFOP<input value={form.cfop} maxLength={4} onChange={e => setForm({...form,cfop:onlyDigits(e.target.value)})} placeholder="4 dígitos" /></label>
+                <label>Origem da mercadoria
+                  <select value={form.origin} onChange={e => setForm({...form,origin:e.target.value})}>
+                    <option value="">Selecione</option>
+                    <option value="0">0 — Nacional</option>
+                    <option value="1">1 — Importação direta</option>
+                    <option value="2">2 — Importada, adquirida no mercado interno</option>
+                    <option value="3">3 — Nacional com conteúdo importado acima de 40% até 70%</option>
+                    <option value="4">4 — Nacional conforme Processo Produtivo Básico</option>
+                    <option value="5">5 — Nacional com conteúdo importado até 40%</option>
+                    <option value="6">6 — Importação direta sem similar nacional (lista CAMEX)</option>
+                    <option value="7">7 — Importada no mercado interno sem similar nacional (lista CAMEX)</option>
+                    <option value="8">8 — Nacional com conteúdo importado acima de 70%</option>
+                  </select>
+                </label>
+                <label>CST/CSOSN do ICMS<input value={form.tax_status} maxLength={3} onChange={e => setForm({...form,tax_status:onlyDigits(e.target.value)})} placeholder="2 ou 3 dígitos" /></label>
+                <label>Alíquota aproximada (%)<input type="number" min="0" max="100" step="0.01" value={form.tax_rate} onChange={e => setForm({...form,tax_rate:e.target.value})} /></label>
+              </div>
+              <small>A alíquota aproximada é informativa; não substitui o cálculo tributário exigido para a NF-e.</small>
+            </fieldset>
           </div>
           {error && <div className="auth-message">{error}</div>}
           <button className="auth-submit" disabled={saving}>{saving ? 'Salvando...' : 'Salvar produto'}</button>
@@ -262,7 +354,7 @@ function Products({ openImport }: { openImport: () => void }) {
     setError('')
     const { data, error: requestError } = await supabase
       .from('products')
-      .select('*,categories(name),brands(name),product_fiscal(ncm,cest,cfop,origin,tax_status)')
+      .select('*,categories(name),brands(name),product_fiscal(ncm,cest,cfop,origin,tax_status,tax_rate)')
       .order('name')
     if (requestError) setError(requestError.message)
     setProducts((data || []) as Product[])
@@ -290,7 +382,7 @@ function Products({ openImport }: { openImport: () => void }) {
         <div className="table-tools"><label><Search size={15}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Buscar por nome, código ou categoria..."/></label><button className="filter"><Filter size={14}/> Filtros</button></div>
         {error && <div className="auth-message table-error">{error}</div>}
         {loading ? <div className="table-empty">Carregando produtos...</div> : (
-          <table><thead><tr><th>Código</th><th>Produto</th><th>Categoria</th><th>Unidade</th><th>Preço Venda</th><th>Estoque</th><th>Status</th><th>Ações</th></tr></thead><tbody>{filtered.map(p => <tr key={p.id}><td>{p.barcode || '-'}</td><td>{p.name}</td><td>{p.categories?.name || '-'}</td><td>{p.unit}</td><td>{p.sale_price.toLocaleString('pt-BR',{style:'currency',currency:'BRL'})}</td><td>{Number(p.stock).toLocaleString('pt-BR')}</td><td><span className={`status ${p.status === 'inactive' ? 'low' : 'active'}`}>{p.status === 'inactive' ? 'Inativo' : 'Ativo'}</span></td><td><button className="table-action" onClick={() => setEditing(p)}><Edit3 size={15}/></button><button className="table-action danger" onClick={() => void removeProduct(p)}><Trash2 size={15}/></button></td></tr>)}</tbody></table>
+          <table><thead><tr><th>Código</th><th>Produto</th><th>Categoria</th><th>Unidade</th><th>Preço Venda</th><th>Estoque</th><th>Status</th><th>Ações</th></tr></thead><tbody>{filtered.map(p => <tr key={p.id}><td>{p.barcode || '-'}</td><td><span className="product-name-cell"><ProductThumbnail imageUrl={p.image_url}/><span>{p.name}</span></span></td><td>{p.categories?.name || '-'}</td><td>{p.unit}</td><td>{p.sale_price.toLocaleString('pt-BR',{style:'currency',currency:'BRL'})}</td><td>{Number(p.stock).toLocaleString('pt-BR')}</td><td><span className={`status ${p.status === 'inactive' ? 'low' : 'active'}`}>{p.status === 'inactive' ? 'Inativo' : 'Ativo'}</span></td><td><button className="table-action" onClick={() => setEditing(p)}><Edit3 size={15}/></button><button className="table-action danger" onClick={() => void removeProduct(p)}><Trash2 size={15}/></button></td></tr>)}</tbody></table>
         )}
         {!loading && filtered.length === 0 && <div className="table-empty">Nenhum produto encontrado.</div>}
         <div className="table-footer"><span>{filtered.length} produto(s)</span></div>
@@ -301,6 +393,512 @@ function Products({ openImport }: { openImport: () => void }) {
   )
 }
 
+type Supplier = {
+  id: string
+  store_id: string
+  name: string
+  document: string | null
+  email: string | null
+  phone: string | null
+  notes: string | null
+  is_active: boolean
+}
+
+function SuppliersPage() {
+  const [suppliers, setSuppliers] = useState<Supplier[]>([])
+  const [storeId, setStoreId] = useState('')
+  const [search, setSearch] = useState('')
+  const [editing, setEditing] = useState<Supplier | null>(null)
+  const [formOpen, setFormOpen] = useState(false)
+  const [form, setForm] = useState({ name: '', document: '', email: '', phone: '', notes: '' })
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  async function load() {
+    if (!supabase) return
+    const { data: membership, error: membershipError } = await supabase
+      .from('store_members').select('store_id').limit(1).maybeSingle()
+    if (membershipError || !membership) {
+      setError(membershipError?.message || 'Estabelecimento não encontrado.')
+      setLoading(false)
+      return
+    }
+    setStoreId(membership.store_id)
+    const { data, error: requestError } = await supabase.from('suppliers')
+      .select('id,store_id,name,document,email,phone,notes,is_active')
+      .order('name')
+    if (requestError) setError(requestError.message)
+    else setError('')
+    setSuppliers((data || []) as Supplier[])
+    setLoading(false)
+  }
+
+  useEffect(() => { void load() }, [])
+
+  function startCreate() {
+    setEditing(null)
+    setForm({ name: '', document: '', email: '', phone: '', notes: '' })
+    setFormOpen(true)
+  }
+
+  function startEdit(supplier: Supplier) {
+    setEditing(supplier)
+    setForm({
+      name: supplier.name,
+      document: supplier.document || '',
+      email: supplier.email || '',
+      phone: supplier.phone || '',
+      notes: supplier.notes || '',
+    })
+    setFormOpen(true)
+  }
+
+  async function save(event: FormEvent) {
+    event.preventDefault()
+    if (!supabase || !storeId) return
+    const document = onlyDigits(form.document)
+    if (document && !((document.length === 11 && validCpf(document)) || (document.length === 14 && validCnpj(document)))) {
+      setError('Informe um CPF ou CNPJ válido, ou deixe o documento vazio.')
+      return
+    }
+    setSaving(true)
+    setError('')
+    const values = {
+      name: form.name.trim(),
+      document: document || null,
+      email: form.email.trim() || null,
+      phone: form.phone.trim() || null,
+      notes: form.notes.trim() || null,
+    }
+    const result = editing
+      ? await supabase.from('suppliers').update({ ...values, updated_at: new Date().toISOString() }).eq('id', editing.id)
+      : await supabase.from('suppliers').insert({ ...values, store_id: storeId })
+    if (result.error) {
+      setError(result.error.message)
+      setSaving(false)
+      return
+    }
+    setFormOpen(false)
+    setSaving(false)
+    await load()
+  }
+
+  async function toggleActive(supplier: Supplier) {
+    if (!supabase) return
+    const { error: requestError } = await supabase.from('suppliers')
+      .update({ is_active: !supplier.is_active, updated_at: new Date().toISOString() }).eq('id', supplier.id)
+    if (requestError) setError(requestError.message)
+    else await load()
+  }
+
+  const filtered = suppliers.filter(supplier =>
+    supplier.name.toLowerCase().includes(search.toLowerCase()) ||
+    (supplier.document || '').includes(onlyDigits(search)),
+  )
+
+  return <>
+    <div className="title-row">
+      <div><span className="title-icon"><Building2 size={21}/></span><div><h1>Fornecedores</h1><p>Cadastro e contato dos fornecedores</p></div></div>
+      <button className="new-product" onClick={startCreate}><Plus size={16}/> Novo fornecedor</button>
+    </div>
+    <section className="panel business-panel">
+      <div className="table-tools"><label><Search size={15}/><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Buscar por nome ou CPF/CNPJ"/></label></div>
+      {error && <div className="auth-message table-error">{error}</div>}
+      {loading ? <div className="table-empty">Carregando fornecedores...</div> : (
+        <div className="business-table-scroll"><table><thead><tr><th>Fornecedor</th><th>CPF/CNPJ</th><th>Telefone</th><th>E-mail</th><th>Status</th><th>Ações</th></tr></thead><tbody>
+          {filtered.map(supplier => <tr key={supplier.id}>
+            <td>{supplier.name}</td><td>{supplier.document || '-'}</td><td>{supplier.phone || '-'}</td><td>{supplier.email || '-'}</td>
+            <td><span className={`status ${supplier.is_active ? 'active' : 'low'}`}>{supplier.is_active ? 'Ativo' : 'Inativo'}</span></td>
+            <td><button className="table-action" onClick={() => startEdit(supplier)} aria-label={`Editar ${supplier.name}`}><Edit3 size={15}/></button>
+              <button className="table-action" onClick={() => void toggleActive(supplier)}>{supplier.is_active ? 'Desativar' : 'Ativar'}</button></td>
+          </tr>)}
+        </tbody></table></div>
+      )}
+      {!loading && filtered.length === 0 && <div className="table-empty">Nenhum fornecedor encontrado.</div>}
+    </section>
+    {formOpen && <div className="modal-backdrop" onClick={() => setFormOpen(false)}>
+      <div className="modal product-modal" onClick={event => event.stopPropagation()}>
+        <button className="modal-close" onClick={() => setFormOpen(false)}><X size={18}/></button>
+        <h2>{editing ? 'Editar fornecedor' : 'Novo fornecedor'}</h2>
+        <form onSubmit={event => void save(event)}>
+          <div className="form-grid">
+            <label className="wide">Nome / razão social<input value={form.name} onChange={event => setForm({...form, name: event.target.value})} required maxLength={160}/></label>
+            <label>CPF/CNPJ<input value={form.document} onChange={event => setForm({...form, document: event.target.value})} maxLength={20}/></label>
+            <label>Telefone<input value={form.phone} onChange={event => setForm({...form, phone: event.target.value})} maxLength={40}/></label>
+            <label className="wide">E-mail<input type="email" value={form.email} onChange={event => setForm({...form, email: event.target.value})} maxLength={160}/></label>
+            <label className="wide">Observações<textarea value={form.notes} onChange={event => setForm({...form, notes: event.target.value})} maxLength={1000}/></label>
+          </div>
+          {error && <div className="auth-message">{error}</div>}
+          <button className="auth-submit" disabled={saving}>{saving ? 'Salvando...' : 'Salvar fornecedor'}</button>
+        </form>
+      </div>
+    </div>}
+  </>
+}
+
+type PurchaseProduct = Pick<Product, 'id' | 'name' | 'unit' | 'cost_price' | 'stock'>
+type PurchaseLineInput = { productId: string; quantity: string; unitCost: string }
+type InstallmentInput = { dueDate: string; amount: string }
+type PurchaseRow = {
+  id: string
+  invoice_number: string | null
+  total: number
+  paid_amount: number
+  received_at: string
+  suppliers: { name: string } | null
+}
+
+function roundMoney(value: number) {
+  return Math.round((value + Number.EPSILON) * 100) / 100
+}
+
+function formatBrl(value: number) {
+  return value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })
+}
+
+function PurchasesPage() {
+  const [suppliers, setSuppliers] = useState<Supplier[]>([])
+  const [products, setProducts] = useState<PurchaseProduct[]>([])
+  const [purchases, setPurchases] = useState<PurchaseRow[]>([])
+  const [supplierId, setSupplierId] = useState('')
+  const [invoiceNumber, setInvoiceNumber] = useState('')
+  const [notes, setNotes] = useState('')
+  const [lines, setLines] = useState<PurchaseLineInput[]>([])
+  const [paidAmount, setPaidAmount] = useState('0')
+  const [paidMethod, setPaidMethod] = useState('')
+  const [installments, setInstallments] = useState<InstallmentInput[]>([])
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+  const total = roundMoney(lines.reduce((sum, line) =>
+    sum + roundMoney(Number(line.quantity || 0) * Number(line.unitCost || 0)), 0))
+  const paid = roundMoney(Number(paidAmount || 0))
+  const installmentTotal = roundMoney(installments.reduce((sum, installment) => sum + Number(installment.amount || 0), 0))
+  const balance = roundMoney(total - paid)
+
+  async function load() {
+    if (!supabase) return
+    const [supplierResult, productResult, purchaseResult] = await Promise.all([
+      supabase.from('suppliers').select('id,store_id,name,document,email,phone,notes,is_active').eq('is_active', true).order('name'),
+      supabase.from('products').select('id,name,unit,cost_price,stock').eq('status', 'active').order('name'),
+      supabase.from('purchases').select('id,invoice_number,total,paid_amount,received_at,suppliers(name)').order('received_at', { ascending: false }).limit(20),
+    ])
+    const loadError = supplierResult.error || productResult.error || purchaseResult.error
+    if (loadError) setError(loadError.message)
+    else setError('')
+    setSuppliers((supplierResult.data || []) as Supplier[])
+    setProducts((productResult.data || []) as PurchaseProduct[])
+    setPurchases((purchaseResult.data || []) as unknown as PurchaseRow[])
+    setLoading(false)
+  }
+
+  useEffect(() => { void load() }, [])
+
+  function addLine() {
+    const available = products.find(product => !lines.some(line => line.productId === product.id))
+    if (!available) return
+    setLines([...lines, {
+      productId: available.id,
+      quantity: '1',
+      unitCost: Number(available.cost_price).toFixed(2),
+    }])
+  }
+
+  function updateLine(index: number, patch: Partial<PurchaseLineInput>) {
+    setLines(current => current.map((line, lineIndex) => lineIndex === index ? { ...line, ...patch } : line))
+  }
+
+  async function receive(event: FormEvent) {
+    event.preventDefault()
+    if (!supabase) return
+    if (!supplierId) {
+      setError('Selecione um fornecedor ativo.')
+      return
+    }
+    if (!lines.length || lines.some(line => !line.productId || Number(line.quantity) <= 0 || Number(line.unitCost) < 0)) {
+      setError('Adicione produtos com quantidade e custo válidos.')
+      return
+    }
+    if (paid < 0 || paid > total || (paid > 0 && !paidMethod)) {
+      setError('Confira o valor e a forma de pagamento à vista.')
+      return
+    }
+    if (roundMoney(installmentTotal) !== balance) {
+      setError('A soma dos vencimentos precisa ser igual ao saldo pendente da compra.')
+      return
+    }
+    if (installments.some(item => !item.dueDate || Number(item.amount) <= 0)) {
+      setError('Informe valor e vencimento válidos para cada parcela.')
+      return
+    }
+    setSaving(true)
+    setError('')
+    setMessage('')
+    const { error: requestError } = await supabase.rpc('receive_purchase', {
+      p_supplier_id: supplierId,
+      p_items: lines.map(line => ({
+        product_id: line.productId,
+        quantity: Number(line.quantity),
+        unit_cost: Number(line.unitCost),
+      })),
+      p_installments: installments.map(item => ({
+        due_date: item.dueDate,
+        amount: Number(item.amount),
+      })),
+      p_paid_amount: paid,
+      p_paid_method: paid > 0 ? paidMethod : null,
+      p_invoice_number: invoiceNumber.trim() || null,
+      p_notes: notes.trim() || null,
+    })
+    if (requestError) {
+      setError(requestError.message)
+      setSaving(false)
+      return
+    }
+    setLines([])
+    setInstallments([])
+    setPaidAmount('0')
+    setPaidMethod('')
+    setInvoiceNumber('')
+    setNotes('')
+    setSaving(false)
+    setError('')
+    setMessage('Compra recebida com sucesso; estoque e custo médio foram atualizados.')
+    await load()
+  }
+
+  return <>
+    <div className="title-row"><div><span className="title-icon"><Receipt size={21}/></span><div><h1>Compras</h1><p>Recebimento integral, estoque e custo médio ponderado</p></div></div></div>
+    <section className="panel purchase-form-panel">
+      <h2>Registrar recebimento de mercadorias</h2>
+      <p className="business-note">Ao confirmar, a compra é registrada integralmente, o estoque é atualizado e o custo médio é recalculado na mesma transação.</p>
+      {error && <div className="auth-message">{error}</div>}
+      {message && <div className="auth-message import-result">{message}</div>}
+      <form onSubmit={event => void receive(event)}>
+        <div className="form-grid business-form-grid">
+          <label>Fornecedor<select value={supplierId} onChange={event => setSupplierId(event.target.value)} required><option value="">Selecione</option>{suppliers.map(supplier => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}</select></label>
+          <label>Número da nota do fornecedor<input value={invoiceNumber} onChange={event => setInvoiceNumber(event.target.value)} maxLength={80}/></label>
+        </div>
+        <div className="purchase-lines">
+          <div className="purchase-lines-heading"><strong>Produtos</strong><button type="button" className="new-product" onClick={addLine} disabled={lines.length >= products.length}><Plus size={14}/> Adicionar produto</button></div>
+          {lines.map((line, index) => {
+            const product = products.find(item => item.id === line.productId)
+            return <div className="purchase-line" key={`${line.productId}-${index}`}>
+              <label>Produto<select value={line.productId} onChange={event => {
+                const selected = products.find(item => item.id === event.target.value)
+                updateLine(index, { productId: event.target.value, unitCost: Number(selected?.cost_price || 0).toFixed(2) })
+              }}>{products.filter(item => item.id === line.productId || !lines.some(other => other.productId === item.id)).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+              <label>Quantidade ({product?.unit || 'UN'})<input type="number" min="0.001" step="0.001" value={line.quantity} onChange={event => updateLine(index, { quantity: event.target.value })} required/></label>
+              <label>Custo unitário<input type="number" min="0" step="0.01" value={line.unitCost} onChange={event => updateLine(index, { unitCost: event.target.value })} required/></label>
+              <strong>{formatBrl(roundMoney(Number(line.quantity || 0) * Number(line.unitCost || 0)))}</strong>
+              <button type="button" className="table-action danger" aria-label="Remover produto" onClick={() => setLines(lines.filter((_, lineIndex) => lineIndex !== index))}><Trash2 size={16}/></button>
+            </div>
+          })}
+          {lines.length === 0 && <div className="table-empty">Adicione os itens que foram recebidos.</div>}
+        </div>
+        <div className="form-grid business-form-grid">
+          <label>Valor pago agora<input type="number" min="0" step="0.01" value={paidAmount} onChange={event => setPaidAmount(event.target.value)}/></label>
+          <label>Forma de pagamento<select value={paidMethod} onChange={event => setPaidMethod(event.target.value)}><option value="">Não pago agora</option><option value="cash">Dinheiro</option><option value="pix">Pix</option><option value="debit">Débito</option><option value="credit">Crédito</option><option value="transfer">Transferência</option><option value="other">Outro</option></select></label>
+          <label className="wide">Observações<input value={notes} onChange={event => setNotes(event.target.value)} maxLength={1000}/></label>
+        </div>
+        <div className="purchase-lines">
+          <div className="purchase-lines-heading"><strong>Vencimentos do saldo ({formatBrl(balance)})</strong><button type="button" className="secondary-button" onClick={() => setInstallments([...installments, { dueDate: '', amount: '' }])} disabled={balance <= 0}><Plus size={14}/> Adicionar vencimento</button></div>
+          {installments.map((installment, index) => <div className="installment-line" key={index}>
+            <label>Vencimento<input type="date" value={installment.dueDate} onChange={event => setInstallments(current => current.map((item, itemIndex) => itemIndex === index ? { ...item, dueDate: event.target.value } : item))} required/></label>
+            <label>Valor<input type="number" min="0.01" step="0.01" value={installment.amount} onChange={event => setInstallments(current => current.map((item, itemIndex) => itemIndex === index ? { ...item, amount: event.target.value } : item))} required/></label>
+            <button type="button" className="table-action danger" aria-label="Remover vencimento" onClick={() => setInstallments(installments.filter((_, itemIndex) => itemIndex !== index))}><Trash2 size={16}/></button>
+          </div>)}
+          <small className={installmentTotal === balance ? 'amount-match' : 'amount-mismatch'}>Parcelado: {formatBrl(installmentTotal)} {installmentTotal === balance ? '✓' : `• diferença ${formatBrl(roundMoney(balance - installmentTotal))}`}</small>
+        </div>
+        <div className="purchase-submit-row"><strong>Total: {formatBrl(total)}</strong><button className="auth-submit" disabled={saving || !lines.length}>{saving ? 'Registrando...' : 'Confirmar recebimento integral'}</button></div>
+      </form>
+    </section>
+    <section className="panel business-panel purchase-history">
+      <div className="panel-head"><h2>Compras recentes</h2></div>
+      {loading ? <div className="table-empty">Carregando compras...</div> : <div className="business-table-scroll"><table><thead><tr><th>Data</th><th>Fornecedor</th><th>Nota</th><th>Total</th><th>Pago</th><th>Em aberto</th></tr></thead><tbody>
+        {purchases.map(purchase => <tr key={purchase.id}><td>{new Date(purchase.received_at).toLocaleString('pt-BR')}</td><td>{purchase.suppliers?.name || '-'}</td><td>{purchase.invoice_number || '-'}</td><td>{formatBrl(Number(purchase.total))}</td><td>{formatBrl(Number(purchase.paid_amount))}</td><td>{formatBrl(Number(purchase.total) - Number(purchase.paid_amount))}</td></tr>)}
+      </tbody></table></div>}
+      {!loading && purchases.length === 0 && <div className="table-empty">Nenhuma compra registrada.</div>}
+    </section>
+  </>
+}
+
+type PayableRow = {
+  id: string
+  due_date: string
+  amount: number
+  paid_amount: number
+  status: 'pending' | 'paid'
+  purchases: { invoice_number: string | null; suppliers: { name: string } | null } | null
+}
+
+type ReceivableRow = {
+  id: string
+  due_date: string
+  amount: number
+  paid_amount: number
+  status: 'pending' | 'paid'
+  installment_number: number
+  customers: { name: string; phone: string | null } | null
+  sales: { number: string } | null
+}
+
+function FinancePage() {
+  const [payables, setPayables] = useState<PayableRow[]>([])
+  const [receivables, setReceivables] = useState<ReceivableRow[]>([])
+  const [amounts, setAmounts] = useState<Record<string, string>>({})
+  const [methods, setMethods] = useState<Record<string, string>>({})
+  const [loading, setLoading] = useState(true)
+  const [savingId, setSavingId] = useState('')
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+
+  async function load() {
+    if (!supabase) return
+    const [payablesResult, receivablesResult] = await Promise.all([
+      supabase.from('accounts_payable')
+        .select('id,due_date,amount,paid_amount,status,purchases(invoice_number,suppliers(name))')
+        .order('due_date'),
+      supabase.from('accounts_receivable')
+        .select('id,due_date,amount,paid_amount,status,installment_number,customers(name,phone),sales(number)')
+        .order('due_date'),
+    ])
+    const requestError = payablesResult.error || receivablesResult.error
+    if (requestError) setError(requestError.message)
+    else setError('')
+    setPayables((payablesResult.data || []) as unknown as PayableRow[])
+    setReceivables((receivablesResult.data || []) as unknown as ReceivableRow[])
+    setLoading(false)
+  }
+
+  useEffect(() => { void load() }, [])
+
+  async function pay(event: FormEvent, payable: PayableRow) {
+    event.preventDefault()
+    if (!supabase) return
+    const amount = Number(amounts[payable.id] ?? Number(payable.amount) - Number(payable.paid_amount))
+    const method = methods[payable.id] || ''
+    setSavingId(payable.id)
+    setError('')
+    setMessage('')
+    const { error: requestError } = await supabase.rpc('pay_account_payable', {
+      p_payable_id: payable.id,
+      p_amount: amount,
+      p_method: method,
+      p_reference: null,
+    })
+    if (requestError) {
+      setError(requestError.message)
+      setSavingId('')
+      return
+    }
+    setMessage('Pagamento registrado.')
+    setSavingId('')
+    setAmounts(current => {
+      const next = { ...current }
+      delete next[payable.id]
+      return next
+    })
+    setMethods(current => {
+      const next = { ...current }
+      delete next[payable.id]
+      return next
+    })
+    await load()
+  }
+
+  async function collect(event: FormEvent, receivable: ReceivableRow) {
+    event.preventDefault()
+    if (!supabase) return
+    const amount = Number(amounts[receivable.id] ?? Number(receivable.amount) - Number(receivable.paid_amount))
+    const method = methods[receivable.id] || ''
+    setSavingId(receivable.id)
+    setError('')
+    setMessage('')
+    const { error: requestError } = await supabase.rpc('pay_account_receivable', {
+      p_receivable_id: receivable.id,
+      p_amount: amount,
+      p_method: method,
+      p_reference: null,
+    })
+    if (requestError) {
+      setError(requestError.message)
+      setSavingId('')
+      return
+    }
+    setMessage('Recebimento registrado.')
+    setSavingId('')
+    setAmounts(current => {
+      const next = { ...current }
+      delete next[receivable.id]
+      return next
+    })
+    setMethods(current => {
+      const next = { ...current }
+      delete next[receivable.id]
+      return next
+    })
+    await load()
+  }
+
+  const pendingTotal = payables.reduce((sum, payable) =>
+    sum + (Number(payable.amount) - Number(payable.paid_amount)), 0)
+  const receivableTotal = receivables.reduce((sum, receivable) =>
+    sum + (Number(receivable.amount) - Number(receivable.paid_amount)), 0)
+
+  return <>
+    <div className="title-row"><div><span className="title-icon"><Wallet size={21}/></span><div><h1>Financeiro</h1><p>Contas a pagar das compras recebidas</p></div></div></div>
+    <section className="metric-grid finance-metric">
+      <div className="metric-card"><div><span>Saldo em aberto</span><strong>{formatBrl(pendingTotal)}</strong><small>Contas de fornecedores</small></div><div className="metric-icon orange"><Wallet size={20}/></div></div>
+      <div className="metric-card"><div><span>Títulos pendentes</span><strong>{payables.filter(item => item.status === 'pending').length}</strong><small>Parcelas a pagar</small></div><div className="metric-icon blue"><Receipt size={20}/></div></div>
+      <div className="metric-card"><div><span>A receber de clientes</span><strong>{formatBrl(receivableTotal)}</strong><small>{receivables.filter(item => item.status === 'pending').length} parcela(s) pendente(s)</small></div><div className="metric-icon green"><Users size={20}/></div></div>
+    </section>
+    {error && <div className="auth-message">{error}</div>}
+    {message && <div className="auth-message import-result">{message}</div>}
+    <section className="panel business-panel">
+      <div className="panel-head"><h2>Contas a pagar</h2></div>
+      {loading ? <div className="table-empty">Carregando contas...</div> : <div className="business-table-scroll"><table><thead><tr><th>Vencimento</th><th>Fornecedor</th><th>Nota</th><th>Valor</th><th>Pago</th><th>Saldo</th><th>Pagamento</th></tr></thead><tbody>
+        {payables.map(payable => {
+          const balance = Number(payable.amount) - Number(payable.paid_amount)
+          return <tr key={payable.id}>
+            <td>{new Date(`${payable.due_date}T00:00:00`).toLocaleDateString('pt-BR')}</td>
+            <td>{payable.purchases?.suppliers?.name || '-'}</td><td>{payable.purchases?.invoice_number || '-'}</td>
+            <td>{formatBrl(Number(payable.amount))}</td><td>{formatBrl(Number(payable.paid_amount))}</td><td>{formatBrl(balance)}</td>
+            <td>{payable.status === 'paid' ? <span className="status active">Pago</span> : <form className="payable-form" onSubmit={event => void pay(event, payable)}>
+              <input aria-label="Valor do pagamento" type="number" min="0.01" max={balance} step="0.01" value={amounts[payable.id] ?? balance.toFixed(2)} onChange={event => setAmounts({ ...amounts, [payable.id]: event.target.value })}/>
+              <select aria-label="Forma de pagamento" value={methods[payable.id] || ''} onChange={event => setMethods({ ...methods, [payable.id]: event.target.value })} required><option value="">Forma</option><option value="cash">Dinheiro</option><option value="pix">Pix</option><option value="debit">Débito</option><option value="credit">Crédito</option><option value="transfer">Transferência</option><option value="other">Outro</option></select>
+              <button className="new-product" disabled={savingId === payable.id}>{savingId === payable.id ? 'Salvando' : 'Registrar'}</button>
+            </form>}</td>
+          </tr>
+        })}
+      </tbody></table></div>}
+      {!loading && payables.length === 0 && <div className="table-empty">Nenhuma conta a pagar.</div>}
+    </section>
+    <section className="panel business-panel receivables-panel">
+      <div className="panel-head"><h2>Contas a receber — vendas fiado</h2></div>
+      {loading ? <div className="table-empty">Carregando contas...</div> : <div className="business-table-scroll"><table><thead><tr><th>Vencimento</th><th>Cliente</th><th>Venda</th><th>Parcela</th><th>Valor</th><th>Pago</th><th>Saldo</th><th>Recebimento</th></tr></thead><tbody>
+        {receivables.map(receivable => {
+          const balance = Number(receivable.amount) - Number(receivable.paid_amount)
+          return <tr key={receivable.id}>
+            <td>{new Date(`${receivable.due_date}T00:00:00`).toLocaleDateString('pt-BR')}</td>
+            <td>{receivable.customers?.name || '-'}</td><td>{receivable.sales?.number || '-'}</td>
+            <td>{receivable.installment_number}</td><td>{formatBrl(Number(receivable.amount))}</td>
+            <td>{formatBrl(Number(receivable.paid_amount))}</td><td>{formatBrl(balance)}</td>
+            <td>{receivable.status === 'paid' ? <span className="status active">Pago</span> : <form className="payable-form" onSubmit={event => void collect(event, receivable)}>
+              <input aria-label="Valor recebido" type="number" min="0.01" max={balance} step="0.01" value={amounts[receivable.id] ?? balance.toFixed(2)} onChange={event => setAmounts({ ...amounts, [receivable.id]: event.target.value })}/>
+              <select aria-label="Forma de recebimento" value={methods[receivable.id] || ''} onChange={event => setMethods({ ...methods, [receivable.id]: event.target.value })} required><option value="">Forma</option><option value="cash">Dinheiro</option><option value="pix">Pix</option><option value="debit">Débito</option><option value="credit">Crédito</option><option value="transfer">Transferência</option><option value="other">Outro</option></select>
+              <button className="new-product" disabled={savingId === receivable.id}>{savingId === receivable.id ? 'Salvando' : 'Registrar'}</button>
+            </form>}</td>
+          </tr>
+        })}
+      </tbody></table></div>}
+      {!loading && receivables.length === 0 && <div className="table-empty">Nenhuma conta a receber.</div>}
+    </section>
+  </>
+}
+
 function Equipment() {
   const [bridgeStatus, setBridgeStatus] = useState<'online'|'offline'|'checking'>('checking')
   const [printerStatus, setPrinterStatus] = useState<'not_confirmed'|'testing'|'confirmed'|'error'>('not_confirmed')
@@ -308,9 +906,9 @@ function Equipment() {
   const [printers, setPrinters] = useState<Array<{name:string;port:string;default:boolean;driver:string}>>([])
   const [selectedPrinter, setSelectedPrinter] = useState(localStorage.getItem('selected_printer') || '')
   useEffect(() => {
-    void fetch('http://127.0.0.1:8847/health').then(response => response.ok ? response.json() : Promise.reject()).then(() => {
+    void bridgeFetch('/health').then(response => response.ok ? response.json() : Promise.reject()).then(() => {
       setBridgeStatus('online')
-      return fetch('http://127.0.0.1:8847/printers')
+      return bridgeFetch('/printers')
     }).then(response => response?.ok ? response.json() : null).then(data => {
       if (data?.printers) setPrinters(data.printers)
     }).catch(() => setBridgeStatus('offline'))
@@ -319,7 +917,7 @@ function Equipment() {
     setPrinterStatus('testing')
     setPrinterMessage('')
     try {
-      const response = await fetch('http://127.0.0.1:8847/printer/test', {
+      const response = await bridgeFetch('/printer/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ printerName: selectedPrinter || undefined }),
@@ -345,14 +943,21 @@ function Equipment() {
 }
 
 type CartItem = Product & { quantity: number }
+type Customer = { id: string; name: string; phone: string | null }
+type CreditInstallmentInput = { dueDate: string; amount: string }
 
 function PDV() {
   const [query, setQuery] = useState('')
   const searchRef = useRef<HTMLInputElement>(null)
   const firstQuantityRef = useRef<HTMLInputElement>(null)
   const [products, setProducts] = useState<Product[]>([])
+  const [customers, setCustomers] = useState<Customer[]>([])
   const [cart, setCart] = useState<CartItem[]>([])
-  const [payment, setPayment] = useState<'cash'|'debit'|'credit'|'pix'>('cash')
+  const [payment, setPayment] = useState<'cash'|'debit'|'credit'|'pix'|'store_credit'>('cash')
+  const [customerId, setCustomerId] = useState('')
+  const [customerName, setCustomerName] = useState('')
+  const [customerPhone, setCustomerPhone] = useState('')
+  const [creditInstallments, setCreditInstallments] = useState<CreditInstallmentInput[]>([])
   const [discount, setDiscount] = useState('0')
   const [received, setReceived] = useState('')
   const [message, setMessage] = useState('')
@@ -363,16 +968,27 @@ function PDV() {
 
   useEffect(() => {
     if (!supabase) return
-    void supabase.from('products').select('*,categories(name),brands(name),product_fiscal(ncm,cest,cfop,origin,tax_status)').eq('status', 'active').order('name').then(({ data }) => setProducts((data || []) as Product[]))
+    void Promise.all([
+      supabase.from('products').select('*,categories(name),brands(name),product_fiscal(ncm,cest,cfop,origin,tax_status,tax_rate)').eq('status', 'active').order('name'),
+      supabase.from('customers').select('id,name,phone').order('name'),
+    ]).then(([productResult, customerResult]) => {
+      setProducts((productResult.data || []) as Product[])
+      setCustomers((customerResult.data || []) as Customer[])
+      if (productResult.error) setMessage(productResult.error.message)
+      else if (customerResult.error) setMessage(customerResult.error.message)
+    })
   }, [])
 
   const filtered = useMemo(() => products.filter(product =>
     product.name.toLowerCase().includes(query.toLowerCase()) ||
     (product.barcode || '').includes(query)
   ), [products, query])
-  const subtotal = cart.reduce((sum, item) => sum + Number(item.sale_price) * item.quantity, 0)
-  const total = Math.max(subtotal - Number(discount || 0), 0)
+  const subtotal = roundMoney(cart.reduce((sum, item) =>
+    sum + roundMoney(Number(item.sale_price) * item.quantity), 0))
+  const total = Math.max(roundMoney(subtotal - Number(discount || 0)), 0)
   const change = payment === 'cash' ? Math.max(Number(received || 0) - total, 0) : 0
+  const creditInstallmentsTotal = roundMoney(creditInstallments.reduce((sum, installment) =>
+    sum + Number(installment.amount || 0), 0))
 
   function addProduct(product: Product) {
     if (product.is_weighed) {
@@ -406,8 +1022,46 @@ function PDV() {
     setCart(current => current.map(item => item.id === productId ? { ...item, quantity: Math.max(quantity, 0) } : item).filter(item => item.quantity > 0))
   }
 
+  function choosePayment(method: typeof payment) {
+    setPayment(method)
+    if (method === 'store_credit' && creditInstallments.length === 0) {
+      setCreditInstallments([{ dueDate: '', amount: total.toFixed(2) }])
+    }
+  }
+
+  function addCreditInstallment() {
+    setCreditInstallments(current => [
+      ...current,
+      { dueDate: '', amount: current.length === 0 ? total.toFixed(2) : '' },
+    ])
+  }
+
+  function handleSearchChange(value: string) {
+    setQuery(value)
+    const scannedProduct = products.find(product => product.barcode === value.trim())
+    if (scannedProduct) {
+      addProduct(scannedProduct)
+      setQuery('')
+      setMessage('')
+    }
+  }
+
   async function finalize() {
     if (!supabase || cart.length === 0) return
+    if (payment === 'store_credit') {
+      if (!customerId && !customerName.trim()) {
+        setMessage('Informe o nome do cliente para registrar a venda fiado.')
+        return
+      }
+      if (!creditInstallments.length || creditInstallments.some(item => !item.dueDate || Number(item.amount) <= 0)) {
+        setMessage('Informe valor e vencimento para cada parcela.')
+        return
+      }
+      if (creditInstallmentsTotal !== total) {
+        setMessage('A soma dos vencimentos precisa ser igual ao total da venda.')
+        return
+      }
+    }
     const paymentAmount = payment === 'cash' ? Number(received || 0) : total
     if (paymentAmount < total) {
       setMessage('Valor recebido insuficiente.')
@@ -415,68 +1069,31 @@ function PDV() {
     }
     setProcessing(true)
     setMessage('')
-    const { data, error } = await supabase.rpc('finalize_sale', {
-      p_items: cart.map(item => ({ product_id: item.id, quantity: item.quantity })),
-      p_payments: [{ method: payment, amount: total }],
-      p_discount: Number(discount || 0),
-    })
-    if (error) setMessage(error.message)
-    else {
-      setLastSaleId(String(data))
-      const { error: nfceError } = await supabase.rpc('create_pending_nfce', { p_sale_id: String(data) })
-      if (nfceError) setMessage(`Venda finalizada, NFC-e pendente: ${nfceError.message}`)
-      else setMessage(`Venda finalizada: ${total.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}`)
-      try {
-        const fiscalResponse = await fetch('http://127.0.0.1:8847/fiscal/nfce/emit', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            sale: {
-              id: String(data),
-              total,
-              discount: Number(discount || 0),
-              payments: [{ method: payment === 'cash' ? 'cash' : payment === 'pix' ? 'pix' : payment === 'credit' ? 'card_credit' : 'card_debit', amount: total }],
-              items: cart.map(item => ({
-                productId: item.id,
-                name: item.name,
-                quantity: item.quantity,
-                unit: item.unit,
-                unitPrice: Number(item.sale_price),
-                total: Number((item.sale_price * item.quantity).toFixed(2)),
-                ncm: item.product_fiscal?.ncm,
-                cfop: item.product_fiscal?.cfop,
-                cst: item.product_fiscal?.tax_status,
-              })),
-            },
-          }),
+    try {
+      const { data, error } = payment === 'store_credit'
+        ? await supabase.rpc('finalize_credit_sale', {
+          p_items: cart.map(item => ({ product_id: item.id, quantity: item.quantity })),
+          p_discount: Number(discount || 0),
+          p_expected_total: total,
+          p_customer_id: customerId || null,
+          p_customer_name: customerId ? null : customerName.trim(),
+          p_customer_phone: customerId ? null : customerPhone.trim() || null,
+          p_installments: creditInstallments.map(item => ({
+            due_date: item.dueDate,
+            amount: Number(item.amount),
+          })),
         })
-        if (fiscalResponse.ok) {
-          const fiscalResult = await fiscalResponse.json()
-          await supabase
-            .from('fiscal_documents')
-            .update({
-              status: fiscalResult.success ? 'authorized' : 'rejected',
-              access_key: fiscalResult.chaveAcesso || null,
-              protocol: fiscalResult.protocolo || null,
-              qr_code: fiscalResult.qrCodeUrl || null,
-              xml_authorized: fiscalResult.xmlAutorizado || null,
-              xml_signature_status: fiscalResult.success ? 'signed' : 'pending',
-              sefaz_status: fiscalResult.errorCode || (fiscalResult.success ? 'authorized' : 'rejected'),
-              sefaz_message: fiscalResult.errorMessage || null,
-              transmitted_at: new Date().toISOString(),
-              authorized_at: fiscalResult.success ? new Date().toISOString() : null,
-            })
-            .eq('sale_id', String(data))
-          setMessage(fiscalResult.success
-            ? 'Venda finalizada e NFC-e autorizada.'
-            : `Venda finalizada. NFC-e rejeitada: ${fiscalResult.errorMessage || fiscalResult.errorHint || 'verifique os dados'}`)
-        } else {
-          const fiscalError = await fiscalResponse.json()
-          setMessage(`Venda finalizada. NFC-e não transmitida: ${fiscalError.error || fiscalError.details || 'configuração pendente'}`)
-        }
-      } catch {
-        setMessage('Venda finalizada. Conexão fiscal indisponível.')
-      }
+        : await supabase.rpc('finalize_sale', {
+          p_items: cart.map(item => ({ product_id: item.id, quantity: item.quantity })),
+          p_payments: [{ method: payment, amount: total }],
+          p_discount: Number(discount || 0),
+        })
+      if (error) setMessage(error.message)
+      else {
+        setLastSaleId(String(data))
+        setMessage(payment === 'store_credit'
+          ? 'Venda fiado finalizada. Nenhum documento fiscal foi transmitido.'
+          : `Venda finalizada por ${total.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}. Nenhuma NF-e 55 foi transmitida; a emissão ainda está bloqueada.`)
       setLastSaleItems(cart.map(item => ({
         quantity: item.quantity,
         name: item.name,
@@ -486,15 +1103,28 @@ function PDV() {
       setCart([])
       setReceived('')
       setDiscount('0')
-      void supabase.from('products').select('*,categories(name),brands(name),product_fiscal(ncm,cest,cfop,origin,tax_status)').eq('status', 'active').order('name').then(({ data: updated }) => setProducts((updated || []) as Product[]))
+      if (payment === 'store_credit') {
+        setPayment('cash')
+        setCustomerId('')
+        setCustomerName('')
+        setCustomerPhone('')
+        setCreditInstallments([])
+        void supabase.from('customers').select('id,name,phone').order('name')
+          .then(({ data: updatedCustomers }) => setCustomers((updatedCustomers || []) as Customer[]))
+      }
+      void supabase.from('products').select('*,categories(name),brands(name),product_fiscal(ncm,cest,cfop,origin,tax_status,tax_rate)').eq('status', 'active').order('name').then(({ data: updated }) => setProducts((updated || []) as Product[]))
+      }
+    } catch (finalizeError) {
+      setMessage(finalizeError instanceof Error ? finalizeError.message : 'Não foi possível finalizar a venda.')
+    } finally {
+      setProcessing(false)
     }
-    setProcessing(false)
   }
 
   async function printReceipt() {
     if (!lastSaleId) return
     try {
-      const response = await fetch('http://127.0.0.1:8847/printer/receipt', {
+      const response = await bridgeFetch('/printer/receipt', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -515,6 +1145,7 @@ function PDV() {
     }
     const lines = [
       'SUPERMARKET',
+      'COMPROVANTE NAO FISCAL',
       `Venda: ${lastSaleId.slice(0, 8).toUpperCase()}`,
       ...lastSaleItems.map(item => `${item.quantity} x ${item.name} - ${item.total}`),
       `TOTAL: ${lastSaleTotal}`,
@@ -583,7 +1214,7 @@ function PDV() {
   return (
     <><div className="title-row"><div><span className="title-icon"><CreditCard size={21}/></span><div><h1>PDV - Caixa 1</h1><p>Registro de vendas</p></div></div><span className="online"><i/> Caixa aberto</span></div>
     <div className="pdv-grid">
-      <section className="panel pdv-products"><div className="pdv-search"><Search size={16}/><input ref={searchRef} autoFocus value={query} onChange={e => setQuery(e.target.value)} onKeyDown={event => {
+      <section className="panel pdv-products"><div className="pdv-search"><Search size={16}/><input ref={searchRef} autoFocus value={query} onChange={e => handleSearchChange(e.target.value)} onKeyDown={event => {
         if (event.key === 'Enter') {
           const exact = filtered.find(product =>
             (product.barcode || '') === query.trim() ||
@@ -595,10 +1226,24 @@ function PDV() {
             setQuery('')
           }
         }
-      }} placeholder="Buscar produto ou código de barras..." /></div><div className="pdv-product-list">{filtered.map(product => <button key={product.id} onClick={() => addProduct(product)}><span className="pdv-thumb">{product.is_weighed ? '⚖️' : '📦'}</span><span><strong>{product.name}</strong><small>{product.barcode || 'Sem código'} • Estoque {Number(product.stock).toLocaleString('pt-BR')}</small></span><b>{Number(product.sale_price).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}{product.is_weighed ? '/kg' : ''}</b></button>)}</div></section>
+      }} placeholder="Busque ou leia o código de barras..." /></div><div className="pdv-product-list">{filtered.map(product => <button key={product.id} onClick={() => addProduct(product)}><ProductThumbnail imageUrl={product.image_url} isWeighed={product.is_weighed}/><span><strong>{product.name}</strong><small>{product.barcode || 'Sem código'} • Estoque {Number(product.stock).toLocaleString('pt-BR')}</small></span><b>{Number(product.sale_price).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}{product.is_weighed ? '/kg' : ''}</b></button>)}</div></section>
       <section className="panel pdv-cart"><h2>Itens da venda</h2><div className="cart-list">{cart.length === 0 ? <div className="table-empty">Carrinho vazio</div> : cart.map((item, index) => <div className="cart-row" key={item.id}><div><strong>{item.name}</strong><small>{Number(item.sale_price).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</small></div><input ref={index === 0 ? firstQuantityRef : undefined} type="number" min={item.is_weighed ? '0.001' : '1'} step={item.is_weighed ? '0.001' : '1'} value={item.quantity} onChange={e => setQuantity(item.id, Number(e.target.value))}/><b>{(item.sale_price * item.quantity).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</b><button onClick={() => setCart(current => current.filter(product => product.id !== item.id))}><Trash2 size={14}/></button></div>)}</div>
       <div className="cart-totals"><label>Desconto<input type="number" min="0" step="0.01" value={discount} onChange={e => setDiscount(e.target.value)}/></label><div><span>Subtotal</span><b>{subtotal.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</b></div><div className="total-row"><span>Total</span><strong>{total.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</strong></div></div>
-      <div className="payment-options">{(['cash','debit','credit','pix'] as const).map(method => <button key={method} className={payment === method ? 'active' : ''} onClick={() => setPayment(method)}>{method === 'cash' ? 'Dinheiro' : method === 'debit' ? 'Débito' : method === 'credit' ? 'Crédito' : 'Pix'}</button>)}</div>
+      <div className="payment-options">{(['cash','debit','credit','pix','store_credit'] as const).map(method => <button key={method} className={payment === method ? 'active' : ''} onClick={() => choosePayment(method)}>{method === 'cash' ? 'Dinheiro' : method === 'debit' ? 'Débito' : method === 'credit' ? 'Crédito' : method === 'pix' ? 'Pix' : 'Fiado'}</button>)}</div>
+      {payment === 'store_credit' && <div className="credit-sale-fields">
+        <label>Cliente<select value={customerId} onChange={event => setCustomerId(event.target.value)}><option value="">Novo cliente (somente nome necessário)</option>{customers.map(customer => <option key={customer.id} value={customer.id}>{customer.name}{customer.phone ? ` • ${customer.phone}` : ''}</option>)}</select></label>
+        {!customerId && <div className="credit-customer-fields">
+          <label>Nome do cliente<input value={customerName} onChange={event => setCustomerName(event.target.value)} maxLength={160} required/></label>
+          <label>Telefone (opcional)<input type="tel" value={customerPhone} onChange={event => setCustomerPhone(event.target.value)} maxLength={40}/></label>
+        </div>}
+        <div className="credit-installments-heading"><strong>Vencimentos do fiado</strong><button type="button" className="secondary-button" onClick={addCreditInstallment}><Plus size={14}/> Adicionar parcela</button></div>
+        {creditInstallments.map((installment, index) => <div className="credit-installment" key={index}>
+          <label>Vencimento<input type="date" value={installment.dueDate} onChange={event => setCreditInstallments(current => current.map((item, itemIndex) => itemIndex === index ? { ...item, dueDate: event.target.value } : item))} required/></label>
+          <label>Valor<input type="number" min="0.01" step="0.01" value={installment.amount} onChange={event => setCreditInstallments(current => current.map((item, itemIndex) => itemIndex === index ? { ...item, amount: event.target.value } : item))} required/></label>
+          <button type="button" className="table-action danger" aria-label="Remover parcela" onClick={() => setCreditInstallments(current => current.filter((_, itemIndex) => itemIndex !== index))}><Trash2 size={15}/></button>
+        </div>)}
+        <small className={creditInstallmentsTotal === total ? 'amount-match' : 'amount-mismatch'}>Parcelado: {formatBrl(creditInstallmentsTotal)} • Total: {formatBrl(total)}</small>
+      </div>}
       {payment === 'cash' && <label className="cash-input">Valor recebido<input type="number" min="0" step="0.01" value={received} onChange={e => setReceived(e.target.value)}/><span>Troco: {change.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</span></label>}
       {message && <div className="auth-message">{message}</div>}<button className="checkout-button" disabled={processing || cart.length === 0} onClick={()=>void finalize()}>{processing ? 'Finalizando...' : 'Finalizar venda'}</button>{lastSaleId && <button className="receipt-button" onClick={printReceipt}><Printer size={14}/> Comprovante</button>}</section>
     </div>
@@ -620,12 +1265,31 @@ function FiscalPage() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState('')
+  const [fiscalTab, setFiscalTab] = useState<'nfe'|'nfce'>('nfe')
   const [providerStatus, setProviderStatus] = useState<'blocked'|'configured'|'homologation_ready'|'homologation_tested'>('blocked')
+  const [nfeConnectionStatus, setNfeConnectionStatus] = useState<'not_tested'|'status_service_responded'>('not_tested')
   const [bridgeFiscalStatus, setBridgeFiscalStatus] = useState<Record<string, unknown> | null>(null)
   const [hasCertificate, setHasCertificate] = useState(false)
   const [certificatePath, setCertificatePath] = useState('')
   const [hasCsc, setHasCsc] = useState(false)
-  const [documents, setDocuments] = useState<Array<{id:string;number:number;series:number;status:string;environment:string;created_at:string;access_key:string|null;protocol:string|null}>>([])
+  const [documents, setDocuments] = useState<Array<{id:string;document_type:'nfce'|'nfe';number:number;series:number;status:string;environment:string;created_at:string;access_key:string|null;protocol:string|null}>>([])
+  const [incomingDocuments, setIncomingDocuments] = useState<Array<{
+    id:string
+    nsu:string
+    document_schema:string
+    access_key:string|null
+    issuer_name:string|null
+    total:number|null
+    issued_at:string|null
+    situation:string|null
+    event_description:string|null
+  }>>([])
+  const [dfeSyncState, setDfeSyncState] = useState<{
+    last_nsu:string
+    max_nsu:string
+    has_more:boolean
+    last_synced_at:string|null
+  } | null>(null)
   const [company, setCompany] = useState<{
     trade_name:string
     legal_name:string
@@ -642,10 +1306,10 @@ function FiscalPage() {
   } | null>(null)
   const [form, setForm] = useState({
     environment: 'homologacao',
-    nfeEnabled: false,
     nfceEnabled: false,
     nfeSeries: '1',
     nfeNextNumber: '1',
+    nfeCrt: '',
     nfceSeries: '1',
     nfceNextNumber: '1',
     cscId: '',
@@ -658,7 +1322,34 @@ function FiscalPage() {
   })
   const [certificateFile, setCertificateFile] = useState<File | null>(null)
 
+  async function uploadCertificateIfSelected(storeId: string) {
+    if (!supabase || !certificateFile) return
+    if (!/\.(pfx|p12)$/i.test(certificateFile.name)) {
+      throw new Error('O certificado deve estar no formato A1 PFX ou P12.')
+    }
+    if (certificateFile.size > 2 * 1024 * 1024) {
+      throw new Error('O certificado excede 2 MB.')
+    }
+    const path = `${storeId}/${certificateFile.name}`
+    const { error: uploadError } = await supabase.storage
+      .from('fiscal-certificates')
+      .upload(path, certificateFile, { upsert: true, contentType: certificateFile.type || 'application/x-pkcs12' })
+    if (uploadError) throw new Error(uploadError.message)
+    const { error: metadataError } = await supabase.rpc('save_fiscal_certificate_metadata', {
+      p_path: path,
+      p_filename: certificateFile.name,
+      p_expires_at: null,
+    })
+    if (metadataError) throw new Error(metadataError.message)
+    setCertificatePath(path)
+    setHasCertificate(true)
+  }
+
   async function cancelFiscalDocument(document: typeof documents[number]) {
+    if (!supabase) {
+      setMessage('Supabase não está configurado.')
+      return
+    }
     if (!document.access_key || !document.protocol) {
       setMessage('Documento não possui chave ou protocolo de autorização.')
       return
@@ -669,7 +1360,7 @@ function FiscalPage() {
       return
     }
     try {
-      const response = await fetch('http://127.0.0.1:8847/fiscal/nfce/cancel', {
+      const response = await bridgeFetch('/fiscal/nfce/cancel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -679,11 +1370,11 @@ function FiscalPage() {
         }),
       })
       const result = await response.json()
-      if (!response.ok) {
+      if (!response.ok || !result.success) {
         setMessage(result.error || 'Cancelamento rejeitado.')
         return
       }
-      await supabase?.from('fiscal_documents')
+      const { error: documentUpdateError } = await supabase.from('fiscal_documents')
         .update({
           status: 'cancelled',
           cancelled_at: new Date().toISOString(),
@@ -691,7 +1382,9 @@ function FiscalPage() {
           sefaz_message: result.errorMessage || 'Cancelamento autorizado',
         })
         .eq('id', document.id)
-      setMessage('Cancelamento fiscal enviado e registrado.')
+      setMessage(documentUpdateError
+        ? `A SEFAZ respondeu ao cancelamento, mas o status não foi salvo: ${documentUpdateError.message}. Confira o documento antes de tentar novamente.`
+        : 'Cancelamento fiscal autorizado e registrado.')
     } catch {
       setMessage('Local Bridge indisponível para cancelar o documento.')
     }
@@ -700,18 +1393,302 @@ function FiscalPage() {
   async function testFiscalConnection() {
     setMessage('')
     try {
-      const response = await fetch('http://127.0.0.1:8847/fiscal/nfce/authorize', {
+      if (!supabase) {
+        setMessage('Supabase não está configurado.')
+        return
+      }
+      if (!form.nfceEnabled) {
+        setMessage('Ative a NFC-e e salve a configuração antes de testar.')
+        return
+      }
+      if (!company || !form.certificatePassword || !form.cscId.trim() || !form.csc.trim()) {
+        setMessage('Para testar, informe os dados da empresa, senha do certificado, CSC e identificador do CSC.')
+        return
+      }
+      let certificateBase64 = ''
+      if (certificateFile) {
+        if (!/\.(pfx|p12)$/i.test(certificateFile.name)) {
+          setMessage('O certificado deve estar no formato A1 PFX ou P12.')
+          return
+        }
+        certificateBase64 = arrayBufferToBase64(await certificateFile.arrayBuffer())
+      } else if (certificatePath) {
+        const { data: certificateBlob, error: downloadError } = await supabase.storage
+          .from('fiscal-certificates')
+          .download(certificatePath)
+        if (downloadError) throw new Error(downloadError.message)
+        if (!certificateBlob) throw new Error('Certificado não encontrado no armazenamento.')
+        certificateBase64 = arrayBufferToBase64(await certificateBlob.arrayBuffer())
+      } else {
+        setMessage('Selecione o certificado A1 PFX/P12.')
+        return
+      }
+      const response = await bridgeFetch('/fiscal/nfce/authorize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ testOnly: true }),
+        body: JSON.stringify({
+          testOnly: true,
+          cnpj: company.cnpj,
+          certificadoBase64: certificateBase64,
+          certificadoSenha: form.certificatePassword,
+          cscId: form.cscId,
+          cscToken: form.csc,
+          inscricaoEstadual: company.state_registration || '',
+          razaoSocial: company.legal_name || company.trade_name,
+          uf: form.uf,
+          municipio: form.municipalityName,
+          codigoMunicipio: form.municipalityCode,
+          cep: company.cep || '',
+          logradouro: company.street || '',
+          numero: company.number || '',
+          bairro: company.neighborhood || '',
+          complemento: company.complement || '',
+          crt: company.tax_regime === 'real' || company.tax_regime === 'presumido' ? '3' : '1',
+          serie: form.nfceSeries,
+          numeroNf: form.nfceNextNumber,
+        }),
       })
       const result = await response.json()
+      setProviderStatus(response.ok ? 'homologation_ready' : 'blocked')
+      setMessage(response.ok
+        ? 'Conexão fiscal testada. Ainda é necessário validar uma emissão em homologação.'
+        : result.error || 'Conexão fiscal não autorizada.')
+    } catch (error) {
       setProviderStatus('blocked')
-      setMessage(result.error || 'Conexão fiscal não autorizada.')
-    } catch {
-      setProviderStatus('blocked')
-      setMessage('Local Bridge fiscal indisponível.')
+      setMessage(error instanceof Error ? error.message : 'Local Bridge fiscal indisponível.')
     }
+  }
+
+  async function testNfeConnection() {
+    setMessage('')
+    setNfeConnectionStatus('not_tested')
+    try {
+      if (!supabase || !company) {
+        setMessage('Configure os dados da empresa antes de testar a NF-e.')
+        return
+      }
+      const missingFields = getNfeConnectionMissingFields()
+      if (missingFields.length) {
+        setMessage(`Complete estes dados antes de testar: ${missingFields.join(', ')}.`)
+        return
+      }
+      let certificateBase64 = ''
+      if (certificateFile) {
+        certificateBase64 = arrayBufferToBase64(await certificateFile.arrayBuffer())
+      } else if (certificatePath) {
+        const { data: certificateBlob, error: downloadError } = await supabase.storage
+          .from('fiscal-certificates')
+          .download(certificatePath)
+        if (downloadError) throw new Error(downloadError.message)
+        if (!certificateBlob) throw new Error('Certificado não encontrado no armazenamento.')
+        certificateBase64 = arrayBufferToBase64(await certificateBlob.arrayBuffer())
+      } else {
+        setMessage('Selecione o certificado A1 PFX/P12.')
+        return
+      }
+      const response = await bridgeFetch('/fiscal/nfe/test-connection', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          environment: 'homologacao',
+          cnpj: company.cnpj,
+          inscricaoEstadual: company.state_registration || '',
+          razaoSocial: company.legal_name || company.trade_name,
+          uf: form.uf,
+          municipio: form.municipalityName,
+          codigoMunicipio: form.municipalityCode,
+          cep: company.cep || '',
+          logradouro: company.street || '',
+          numero: company.number || '',
+          bairro: company.neighborhood || '',
+          complemento: company.complement || '',
+          crt: form.nfeCrt,
+          serie: form.nfeSeries,
+          numeroNf: Number(form.nfeNextNumber),
+          certificadoBase64: certificateBase64,
+          certificadoSenha: form.certificatePassword,
+        }),
+      })
+      const result = await response.json()
+      if (!response.ok || !result.success) {
+        setMessage(result.error || 'Não foi possível conectar à SEFAZ.')
+        return
+      }
+      setNfeConnectionStatus('status_service_responded')
+      setMessage(`O endpoint de status configurado respondeu: ${result.message || 'consulta concluída.'} Isso não confirma autorização de NF-e nem habilita emissão.`)
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Local Bridge fiscal indisponível.')
+    }
+  }
+
+  async function syncIncomingNfe() {
+    if (!supabase || !company) {
+      setMessage('Configure os dados da empresa antes de sincronizar documentos.')
+      return
+    }
+    if (form.uf !== 'MA') {
+      setMessage('A sincronização DF-e está configurada somente para o Maranhão (MA).')
+      return
+    }
+    if (!form.certificatePassword) {
+      setMessage('Informe a senha do certificado A1 para sincronizar. Por segurança, ela não é recuperada do Vault.')
+      return
+    }
+
+    const { data: membership, error: membershipError } = await supabase
+      .from('store_members')
+      .select('store_id,role')
+      .limit(1)
+      .maybeSingle()
+    if (membershipError) {
+      setMessage(membershipError.message)
+      return
+    }
+    if (!membership || membership.role !== 'owner') {
+      setMessage('Somente o proprietário pode sincronizar documentos fiscais.')
+      return
+    }
+
+    let certificateBase64 = ''
+    let completedPages = 0
+    let importedCount = 0
+    try {
+      if (certificateFile) {
+        if (!/\.(pfx|p12)$/i.test(certificateFile.name) || certificateFile.size > 2 * 1024 * 1024) {
+          throw new Error('Selecione um certificado A1 PFX/P12 de até 2 MB.')
+        }
+        certificateBase64 = arrayBufferToBase64(await certificateFile.arrayBuffer())
+      } else if (certificatePath) {
+        const { data: certificateBlob, error: downloadError } = await supabase.storage
+          .from('fiscal-certificates')
+          .download(certificatePath)
+        if (downloadError) throw new Error(downloadError.message)
+        if (!certificateBlob) throw new Error('Certificado não encontrado no armazenamento.')
+        if (certificateBlob.size > 2 * 1024 * 1024) throw new Error('O certificado excede 2 MB.')
+        certificateBase64 = arrayBufferToBase64(await certificateBlob.arrayBuffer())
+      } else {
+        throw new Error('Selecione ou salve o certificado A1 antes de sincronizar.')
+      }
+
+      const { data: syncState, error: syncStateError } = await supabase
+        .from('fiscal_dfe_sync_state')
+        .select('last_nsu,max_nsu,has_more,last_synced_at')
+        .eq('store_id', membership.store_id)
+        .eq('environment', 'homologacao')
+        .maybeSingle()
+      if (syncStateError) {
+        throw new Error('Aplique a migration 016 para habilitar a sincronização DF-e.')
+      }
+      if (syncState?.last_synced_at && !syncState.has_more) {
+        const lastSyncTime = Date.parse(syncState.last_synced_at)
+        if (Number.isFinite(lastSyncTime) && Date.now() - lastSyncTime < 60 * 60 * 1000) {
+          throw new Error('A SEFAZ limita consultas sem documentos; tente novamente após 1 hora.')
+        }
+      }
+
+      setSaving(true)
+      setMessage('Conectando à distribuição DF-e da SEFAZ em homologação...')
+      let lastNsu = syncState?.last_nsu || '000000000000000'
+      let pages = 0
+      let hasMore = false
+      do {
+        const response = await bridgeFetch('/fiscal/nfe/distribute', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            environment: 'homologacao',
+            cnpj: company.cnpj,
+            uf: form.uf,
+            certificadoBase64: certificateBase64,
+            certificadoSenha: form.certificatePassword,
+            ultNSU: lastNsu,
+          }),
+        })
+        const result = await response.json() as Record<string, unknown>
+        if (!response.ok || result.success !== true) {
+          throw new Error(typeof result.error === 'string' ? result.error : 'A SEFAZ não retornou documentos.')
+        }
+        if (
+          !Array.isArray(result.itens) ||
+          typeof result.ultNSU !== 'string' ||
+          !/^\d{15}$/.test(result.ultNSU) ||
+          typeof result.maxNSU !== 'string' ||
+          !/^\d{15}$/.test(result.maxNSU) ||
+          typeof result.temMais !== 'boolean'
+        ) {
+          throw new Error('Resposta da distribuição DF-e em formato inválido; o cursor não foi atualizado.')
+        }
+
+        const { data: inserted, error: saveError } = await supabase.rpc('store_incoming_nfe_distribution', {
+          p_environment: 'homologacao',
+          p_ult_nsu: result.ultNSU,
+          p_max_nsu: result.maxNSU,
+          p_tem_mais: result.temMais,
+          p_items: result.itens,
+        })
+        if (saveError) throw new Error(saveError.message)
+
+        importedCount += Number(inserted || 0)
+        pages += 1
+        completedPages = pages
+        lastNsu = result.ultNSU
+        hasMore = result.temMais
+        setMessage(`Sincronizando página ${pages}; ${importedCount} documento(s) novo(s) salvo(s)...`)
+      } while (hasMore && pages < 10)
+
+      const [{ data: refreshedState, error: refreshedStateError }, { data: refreshedDocuments, error: documentsError }] = await Promise.all([
+        supabase.from('fiscal_dfe_sync_state')
+          .select('last_nsu,max_nsu,has_more,last_synced_at')
+          .eq('store_id', membership.store_id)
+          .eq('environment', 'homologacao')
+          .maybeSingle(),
+        supabase.from('incoming_fiscal_documents')
+          .select('id,nsu,document_schema,access_key,issuer_name,total,issued_at,situation,event_description')
+          .eq('environment', 'homologacao')
+          .order('nsu', { ascending: false })
+          .limit(20),
+      ])
+      if (refreshedStateError) throw new Error(refreshedStateError.message)
+      if (documentsError) throw new Error(documentsError.message)
+      setDfeSyncState(refreshedState)
+      setIncomingDocuments((refreshedDocuments || []) as typeof incomingDocuments)
+      setMessage(hasMore
+        ? `Sincronização parcial: ${importedCount} documento(s) novo(s) em ${pages} páginas. Há mais documentos; sincronize novamente para continuar.`
+        : importedCount
+          ? `${importedCount} documento(s) fiscal(is) novo(s) sincronizado(s) em homologação.`
+          : 'Sincronização concluída; não havia novas NF-e disponíveis em homologação.')
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : 'Não foi possível sincronizar documentos da SEFAZ.'
+      setMessage(completedPages
+        ? `Sincronização interrompida após salvar ${importedCount} documento(s) em ${completedPages} página(s): ${errorMessage}`
+        : errorMessage)
+    } finally {
+      setSaving(false)
+      setForm(current => ({ ...current, certificatePassword: '' }))
+    }
+  }
+
+  function getNfeConnectionMissingFields() {
+    const missing: string[] = []
+    if (!company) return ['dados cadastrais da empresa']
+    if (!/^\d{14}$/.test((company.cnpj || '').replace(/\D/g, ''))) missing.push('CNPJ válido')
+    if (!(company.legal_name || company.trade_name)?.trim()) missing.push('razão social')
+    if (!company.street?.trim()) missing.push('logradouro')
+    if (!company.number?.trim()) missing.push('número do endereço')
+    if (!company.neighborhood?.trim()) missing.push('bairro')
+    if (!/^\d{8}$/.test((company.cep || '').replace(/\D/g, ''))) missing.push('CEP com 8 dígitos')
+    if (!form.municipalityName.trim()) missing.push('município')
+    if (!/^\d{7}$/.test(form.municipalityCode.trim())) missing.push('código IBGE do município com 7 dígitos')
+    if (form.uf !== 'MA') missing.push('UF MA')
+    if (company.tax_regime === 'mei') missing.push('provedor compatível com CRT 4 do MEI')
+    else if (!['1', '2', '3'].includes(form.nfeCrt)) missing.push('CRT confirmado pelo contador')
+    if (!/^\d{1,3}$/.test(form.nfeSeries) || Number(form.nfeSeries) < 1) missing.push('série NF-e entre 1 e 999')
+    if (!/^\d+$/.test(form.nfeNextNumber) || Number(form.nfeNextNumber) < 1) missing.push('próximo número NF-e')
+    if (!certificateFile && !certificatePath) missing.push('certificado A1 PFX/P12')
+    if (certificateFile && !/\.(pfx|p12)$/i.test(certificateFile.name)) missing.push('certificado no formato PFX/P12')
+    if (certificateFile && certificateFile.size > 2 * 1024 * 1024) missing.push('certificado A1 de até 2 MB')
+    if (!form.certificatePassword) missing.push('senha do certificado')
+    return missing
   }
 
   useEffect(() => {
@@ -724,15 +1701,33 @@ function FiscalPage() {
         return
       }
       const [{ data: store }, { data: fiscal }] = await Promise.all([
-        supabase!.from('stores').select('trade_name,legal_name,cnpj,state_registration,tax_regime,cep,street,number,complement,neighborhood,city,state_code').eq('id', membership.store_id).maybeSingle(),
+        supabase!.from('stores').select('trade_name,legal_name,cnpj,state_registration,tax_regime,cep:postal_code,street,number,complement,neighborhood,city,state_code').eq('id', membership.store_id).maybeSingle(),
         supabase!.from('fiscal_configurations').select('*').eq('store_id', membership.store_id).maybeSingle(),
       ])
       const { data: fiscalDocuments } = await supabase!
         .from('fiscal_documents')
-        .select('id,number,series,status,environment,created_at,access_key,protocol')
+        .select('id,document_type,number,series,status,environment,created_at,access_key,protocol')
         .order('created_at', { ascending: false })
         .limit(10)
+      const [dfeStateResult, incomingDocumentsResult] = await Promise.all([
+        supabase!.from('fiscal_dfe_sync_state')
+          .select('last_nsu,max_nsu,has_more,last_synced_at')
+          .eq('store_id', membership.store_id)
+          .eq('environment', 'homologacao')
+          .maybeSingle(),
+        supabase!.from('incoming_fiscal_documents')
+          .select('id,nsu,document_schema,access_key,issuer_name,total,issued_at,situation,event_description')
+          .eq('environment', 'homologacao')
+          .order('nsu', { ascending: false })
+          .limit(20),
+      ])
       setCompany(store as typeof company)
+      if (dfeStateResult.error || incomingDocumentsResult.error) {
+        setMessage('Aplique a migration 016 para habilitar o armazenamento seguro da sincronização DF-e.')
+      } else {
+        setDfeSyncState(dfeStateResult.data)
+        setIncomingDocuments((incomingDocumentsResult.data || []) as typeof incomingDocuments)
+      }
       if (fiscal) {
         setHasCertificate(Boolean(fiscal.certificate_path))
         setCertificatePath(fiscal.certificate_path || '')
@@ -740,10 +1735,10 @@ function FiscalPage() {
         setProviderStatus(fiscal.provider_status || 'blocked')
         setForm({
           environment: fiscal.environment || 'homologacao',
-          nfeEnabled: Boolean(fiscal.nfe_enabled),
           nfceEnabled: Boolean(fiscal.nfce_enabled),
           nfeSeries: String(fiscal.nfe_series || 1),
           nfeNextNumber: String(fiscal.nfe_next_number || 1),
+          nfeCrt: fiscal.nfe_crt || (store?.tax_regime === 'real' || store?.tax_regime === 'presumido' ? '3' : ''),
           nfceSeries: String(fiscal.nfce_series || 1),
           nfceNextNumber: String(fiscal.nfce_next_number || 1),
           cscId: fiscal.csc_id || '',
@@ -755,17 +1750,19 @@ function FiscalPage() {
           municipalRegistration: fiscal.municipal_registration || '',
         })
       }
-      setDocuments((fiscalDocuments || []) as Array<{id:string;number:number;series:number;status:string;environment:string;created_at:string;access_key:string|null;protocol:string|null}>)
-      void fetch('http://127.0.0.1:8847/fiscal/status')
+      setDocuments((fiscalDocuments || []) as Array<{id:string;document_type:'nfce'|'nfe';number:number;series:number;status:string;environment:string;created_at:string;access_key:string|null;protocol:string|null}>)
+      void bridgeFetch('/fiscal/status')
         .then(response => response.ok ? response.json() : Promise.reject())
-        .then((status: Record<string, unknown>) => setBridgeFiscalStatus(status))
+        .then((status: Record<string, unknown>) => {
+          setBridgeFiscalStatus(status)
+        })
         .catch(() => setBridgeFiscalStatus({ status: 'bridge_offline' }))
       setLoading(false)
     }
     void load()
   }, [])
 
-  async function save(event: FormEvent) {
+  async function saveNfce(event: FormEvent) {
     event.preventDefault()
     if (!supabase) return
     setSaving(true)
@@ -798,8 +1795,8 @@ function FiscalPage() {
       p_uf: form.uf,
       p_ibge_municipality_code: form.municipalityCode,
       p_municipal_registration: form.municipalRegistration,
-      p_nfce_series: Number(form.nfceSeries),
-      p_nfce_next_number: Number(form.nfceNextNumber),
+      p_series: Number(form.nfceSeries),
+      p_next_number: Number(form.nfceNextNumber),
       p_csc_id: form.cscId || null,
       p_csc: form.csc || null,
       p_certificate_password: form.certificatePassword || null,
@@ -809,42 +1806,17 @@ function FiscalPage() {
       setSaving(false)
       return
     }
-
-    if (certificateFile) {
-      if (!/\.(pfx|p12)$/i.test(certificateFile.name)) {
-        setMessage('O certificado deve estar no formato A1 PFX ou P12.')
-        setSaving(false)
-        return
-      }
-      if (certificateFile.size > 2 * 1024 * 1024) {
-        setMessage('O certificado excede 2 MB.')
-        setSaving(false)
-        return
-      }
-      const path = `${membership.store_id}/${certificateFile.name}`
-      const { error: uploadError } = await supabase.storage
-        .from('fiscal-certificates')
-        .upload(path, certificateFile, { upsert: true, contentType: certificateFile.type || 'application/x-pkcs12' })
-      if (uploadError) {
-        setMessage(uploadError.message)
-        setSaving(false)
-        return
-      }
-      const { error: metadataError } = await supabase.rpc('save_fiscal_certificate_metadata', {
-        p_path: path,
-        p_filename: certificateFile.name,
-        p_expires_at: null,
-      })
-      if (metadataError) {
-        setMessage(metadataError.message)
-        setSaving(false)
-        return
-      }
+    try {
+      await uploadCertificateIfSelected(membership.store_id)
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Não foi possível salvar o certificado.')
+      setSaving(false)
+      return
     }
     const selectedCertificate = certificateFile
     setCertificateFile(null)
     setForm(current => ({ ...current, csc: '', certificatePassword: '' }))
-    setHasCertificate(form.nfceEnabled ? true : hasCertificate)
+    if (selectedCertificate) setHasCertificate(true)
     setMessage('Configuração fiscal salva. Testando conexão automática...')
 
     if (form.nfceEnabled) {
@@ -859,7 +1831,7 @@ function FiscalPage() {
           if (downloadError) throw new Error(downloadError.message)
           if (certificateBlob) certificateBase64 = arrayBufferToBase64(await certificateBlob.arrayBuffer())
         }
-        const bridgeResponse = await fetch('http://127.0.0.1:8847/fiscal/nfce/authorize', {
+        const bridgeResponse = await bridgeFetch('/fiscal/nfce/authorize', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -919,36 +1891,121 @@ function FiscalPage() {
     setSaving(false)
   }
 
+  async function saveNfe(event: FormEvent) {
+    event.preventDefault()
+    if (!supabase) return
+    setSaving(true)
+    setMessage('')
+    const { data: membership } = await supabase.from('store_members').select('store_id').limit(1).maybeSingle()
+    if (!membership) {
+      setMessage('Estabelecimento não encontrado.')
+      setSaving(false)
+      return
+    }
+    const missingFields = getNfeConnectionMissingFields()
+    if (missingFields.length) {
+      setMessage(`Complete estes dados antes de salvar: ${missingFields.join(', ')}.`)
+      setSaving(false)
+      return
+    }
+
+    try {
+      await uploadCertificateIfSelected(membership.store_id)
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Não foi possível salvar o certificado.')
+      setSaving(false)
+      return
+    }
+
+    const { error } = await supabase.rpc('save_nfe_connection_profile', {
+      p_crt: form.nfeCrt,
+      p_series: Number(form.nfeSeries),
+      p_next_number: Number(form.nfeNextNumber),
+      p_uf: form.uf,
+      p_ibge_municipality_code: form.municipalityCode,
+      p_certificate_password: form.certificatePassword,
+    })
+    if (error) {
+      setMessage(`Certificado enviado, mas a configuração NF-e não foi salva: ${error.message}`)
+      setSaving(false)
+      return
+    }
+
+    if (certificateFile) setCertificateFile(null)
+    setNfeConnectionStatus('not_tested')
+    setMessage('Configuração NF-e salva em homologação. Agora teste o serviço de status da SEFAZ.')
+    setSaving(false)
+  }
+
   if (loading) return <><div className="title-row"><div><h1>Integração Fiscal</h1></div></div><section className="panel placeholder"><Settings size={38}/><p>Carregando configuração...</p></section></>
+  const nfeMissingFields = getNfeConnectionMissingFields()
+  const displayedDocuments = documents.filter(document => document.document_type === 'nfe')
   return (
     <>
       <div className="title-row"><div><span className="title-icon"><CreditCard size={21}/></span><div><h1>Integração Fiscal</h1><p>Configuração individual da empresa</p></div></div></div>
-      <form className="panel fiscal-panel" onSubmit={save}>
+      <div className="fiscal-tabs" role="tablist" aria-label="Tipo de documento fiscal">
+        <button type="button" role="tab" id="nfe-tab" aria-controls="fiscal-settings-panel" aria-selected={fiscalTab === 'nfe'} className={fiscalTab === 'nfe' ? 'active' : ''} onClick={() => { setFiscalTab('nfe'); setMessage('') }}>NF-e 55 — sem CSC</button>
+      </div>
+      <form className="panel fiscal-panel" id="fiscal-settings-panel" role="tabpanel" aria-labelledby={`${fiscalTab}-tab`} onSubmit={fiscalTab === 'nfe' ? saveNfe : saveNfce}>
         <div className="fiscal-company">
           <span>Empresa</span>
           <strong>{company?.trade_name || company?.legal_name || '-'}</strong>
           <small>CNPJ {company?.cnpj || '-'} • IE {company?.state_registration || 'Não informado'} • {company?.tax_regime || '-'}</small>
         </div>
-        <div className="form-grid fiscal-grid">
+        <div className="fiscal-shared-fields">
+          <div className="form-grid fiscal-grid">
           <label>Ambiente<select value={form.environment} onChange={e => setForm({...form,environment:e.target.value})}><option value="homologacao">Homologação</option><option value="producao" disabled>Produção (bloqueada)</option></select></label>
           <label>UF<input value={form.uf} maxLength={2} onChange={e => setForm({...form,uf:e.target.value.toUpperCase()})} placeholder="MA" /></label>
           <label>Código IBGE do município<input value={form.municipalityCode} onChange={e => setForm({...form,municipalityCode:onlyDigits(e.target.value)})} placeholder="7 dígitos" maxLength={7} /></label>
           <label>Nome do município<input value={form.municipalityName} onChange={e => setForm({...form,municipalityName:e.target.value})} placeholder="Ex.: Açailândia" /></label>
-          <label>Inscrição municipal<input value={form.municipalRegistration} onChange={e => setForm({...form,municipalRegistration:e.target.value})} /></label>
+          <label>Certificado digital A1<input type="file" accept=".pfx,.p12" onChange={e => setCertificateFile(e.target.files?.[0] || null)} /></label>
+          <label>Senha do certificado A1<input type="password" value={form.certificatePassword} onChange={e => setForm({...form,certificatePassword:e.target.value})} placeholder="Senha do arquivo PFX/P12" /></label>
+          </div>
+          <small className="fiscal-shared-hint">Este fluxo usa somente NF-e modelo 55; CSC não é utilizado. A emissão de NFC-e não está habilitada neste perfil.</small>
+        </div>
+        {fiscalTab === 'nfe' ? (
+          <section className="nfe-connection">
+            <h2>NF-e modelo 55 — conexão com a SEFAZ</h2>
+            <p>O teste consulta o serviço de status em homologação. Não transmite nem autoriza uma nota. CSC não é necessário.</p>
+            <div className="form-grid fiscal-grid">
+              <label>CRT NF-e (confirme com o contador)
+                <select value={form.nfeCrt} onChange={e => setForm({...form,nfeCrt:e.target.value})}>
+                  <option value="">Selecione</option>
+                  <option value="1">1 — Simples Nacional</option>
+                  <option value="2">2 — Simples Nacional, excesso de sublimite</option>
+                  <option value="3">3 — Regime normal</option>
+                </select>
+              </label>
+              <label>Série NF-e<input type="number" min="1" max="999" value={form.nfeSeries} onChange={e => setForm({...form,nfeSeries:e.target.value})}/></label>
+              <label>Próximo número NF-e<input type="number" min="1" value={form.nfeNextNumber} onChange={e => setForm({...form,nfeNextNumber:e.target.value})}/></label>
+            </div>
+            <div className="nfe-required-fields">
+              <strong>{nfeMissingFields.length ? 'Pendências para conectar' : 'Dados básicos preenchidos'}</strong>
+              {nfeMissingFields.length > 0 && <ul>{nfeMissingFields.map(field => <li key={field}>{field}</li>)}</ul>}
+              <small>Razão social, CNPJ e endereço vêm do cadastro da empresa em Configurações. O certificado precisa ser A1 válido e corresponder ao CNPJ.</small>
+            </div>
+            <div className="nfe-connection-actions">
+              <button type="button" disabled={saving || nfeMissingFields.length > 0} onClick={() => void testNfeConnection()}>Testar serviço de status (homologação)</button>
+              <span>Status: {nfeConnectionStatus === 'status_service_responded' ? 'respondeu ao teste' : 'não testado'}</span>
+            </div>
+          </section>
+        ) : (
+          <section className="nfce-setup">
+            <h2>NFC-e modelo 65</h2>
+            <p>A NFC-e usa CSC e configuração própria. Estes campos não são usados pela NF-e.</p>
+            <div className="form-grid fiscal-grid">
           <label>Identificador CSC<input value={form.cscId} onChange={e => setForm({...form,cscId:e.target.value})} placeholder="Ex.: 000001" /></label>
           <label>CSC<input type="password" value={form.csc} onChange={e => setForm({...form,csc:e.target.value})} placeholder="Deixe vazio para manter" /></label>
-          <label>Série NF-e<input type="number" min="1" value={form.nfeSeries} onChange={e => setForm({...form,nfeSeries:e.target.value})}/></label>
-          <label>Próxima NF-e<input type="number" min="1" value={form.nfeNextNumber} onChange={e => setForm({...form,nfeNextNumber:e.target.value})}/></label>
           <label>Série NFC-e<input type="number" min="1" value={form.nfceSeries} onChange={e => setForm({...form,nfceSeries:e.target.value})}/></label>
           <label>Próxima NFC-e<input type="number" min="1" value={form.nfceNextNumber} onChange={e => setForm({...form,nfceNextNumber:e.target.value})}/></label>
-          <label>Certificado A1 PFX/P12<input type="file" accept=".pfx,.p12" onChange={e => setCertificateFile(e.target.files?.[0] || null)} /></label>
-          <label>Senha do certificado A1<input type="password" value={form.certificatePassword} onChange={e => setForm({...form,certificatePassword:e.target.value})} placeholder="Será armazenada no Vault" /></label>
-          <label className="check-label"><input type="checkbox" checked={form.nfeEnabled} onChange={e => setForm({...form,nfeEnabled:e.target.checked})}/> Emitir NF-e</label>
           <label className="check-label"><input type="checkbox" checked={form.nfceEnabled} onChange={e => setForm({...form,nfceEnabled:e.target.checked})}/> Emitir NFC-e</label>
-        </div>
+            </div>
+          </section>
+        )}
         {message && <div className="auth-message">{message}</div>}
-        <button className="auth-submit fiscal-save" disabled={saving}>{saving ? 'Salvando...' : 'Salvar integração fiscal'}</button>
-        <div className="fiscal-warning">Produção bloqueada. A emissão real depende de homologação, certificado válido, contingência, autorização fiscal e integração SEFAZ.</div>
+        <button className="auth-submit fiscal-save" disabled={saving}>{saving ? 'Salvando...' : `Salvar configuração ${fiscalTab === 'nfe' ? 'NF-e' : 'NFC-e'}`}</button>
+        {fiscalTab === 'nfce' && <>
+        <div className="fiscal-warning">Produção bloqueada até concluir e validar a homologação.</div>
         <div className="fiscal-provider">
           <div>
             <strong>Conexão SEFAZ</strong>
@@ -957,26 +2014,73 @@ function FiscalPage() {
           </div>
           <button type="button" onClick={() => void testFiscalConnection()}>Testar conexão fiscal</button>
         </div>
+        </>}
         <div className="fiscal-documents">
           <h2>Documentos fiscais recentes</h2>
-          {documents.length === 0 ? (
+          {displayedDocuments.length === 0 ? (
             <p>Nenhum documento fiscal gerado.</p>
           ) : (
             <table>
               <thead><tr><th>Documento</th><th>Série/Número</th><th>Ambiente</th><th>Status</th><th>Ação</th></tr></thead>
-              <tbody>{documents.map(document => (
+              <tbody>{displayedDocuments.map(document => (
                 <tr key={document.id}>
-                  <td>NFC-e</td>
+                  <td>{document.document_type === 'nfe' ? 'NF-e' : 'NFC-e'}</td>
                   <td>{document.series}/{document.number}</td>
                   <td>{document.environment}</td>
                   <td>{document.status}</td>
-                  <td>{document.status === 'authorized' ? <button type="button" onClick={() => void cancelFiscalDocument(document)}>Cancelar</button> : '-'}</td>
+                  <td>{document.document_type === 'nfce' && document.status === 'authorized' ? <button type="button" onClick={() => void cancelFiscalDocument(document)}>Cancelar</button> : '-'}</td>
                 </tr>
               ))}</tbody>
             </table>
           )}
         </div>
       </form>
+      {fiscalTab === 'nfe' && <>
+        <section className="panel fiscal-documents incoming-nfe-sync" aria-labelledby="incoming-nfe-title">
+          <h2 id="incoming-nfe-title">NF-e recebidas de fornecedores</h2>
+          <p>Consulta a distribuição DF-e da SEFAZ em homologação. Os XMLs recebidos ficam salvos para conferência; não lançam compras nem alteram o estoque automaticamente.</p>
+          <div className="nfe-connection-actions">
+            <button type="button" disabled={saving} onClick={() => void syncIncomingNfe()}>
+              {saving ? 'Sincronizando...' : 'Sincronizar NF-e recebidas'}
+            </button>
+            <span>
+              {dfeSyncState
+                ? `NSU ${dfeSyncState.last_nsu} de ${dfeSyncState.max_nsu}${dfeSyncState.has_more ? ' — há mais documentos' : ''}`
+                : 'Ainda não sincronizado'}
+            </span>
+          </div>
+          {dfeSyncState?.last_synced_at && <small>Última consulta: {new Date(dfeSyncState.last_synced_at).toLocaleString('pt-BR')}</small>}
+          {incomingDocuments.length === 0 ? (
+            <p>Nenhuma NF-e recebida armazenada.</p>
+          ) : (
+            <table>
+              <thead><tr><th>Emitente</th><th>Documento</th><th>Data</th><th>Total</th><th>Situação</th></tr></thead>
+              <tbody>{incomingDocuments.map(document => (
+                <tr key={document.id}>
+                  <td>{document.issuer_name || 'Emitente não identificado'}</td>
+                  <td>{document.document_schema}{document.access_key ? ` • ${document.access_key}` : ''}</td>
+                  <td>{document.issued_at ? new Date(document.issued_at).toLocaleDateString('pt-BR') : '-'}</td>
+                  <td>{document.total === null ? '-' : Number(document.total).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}</td>
+                  <td>{document.event_description || document.situation || '-'}</td>
+                </tr>
+              ))}</tbody>
+            </table>
+          )}
+        </section>
+        <section className="panel nfe-readiness" aria-labelledby="nfe-readiness-title">
+          <h2 id="nfe-readiness-title">NF-e modelo 55 — prioridade de integração</h2>
+          <p>NF-e 55 não usa CSC. Confirme com a contabilidade e a SEFAZ-MA se este modelo atende às vendas de balcão da loja. A emissão permanece bloqueada até a geração tributária e a autorização real serem validadas.</p>
+          <strong>Bloqueios verificados</strong>
+          <ul>
+            <li>O gerador fiscal instalado fixa CST 07 para PIS/COFINS e informa totais de ICMS zerados; ele nao e seguro para emitir NF-e.</li>
+            <li>O cadastro fiscal dos produtos ainda nao guarda toda a tributacao por item; esses dados devem ser definidos pelo responsavel fiscal da empresa.</li>
+            <li>O cadastro atual de clientes guarda nome e telefone, sem dados fiscais e endereco do destinatario quando forem exigidos.</li>
+            <li>Consultar o status da SEFAZ nao valida o XML fiscal nem comprova a autorizacao de uma NF-e completa.</li>
+            <li>O provider direciona MA ao SVRS por fallback; essa rota ainda precisa de conferencia em fonte oficial atualizada.</li>
+          </ul>
+          <p className="nfe-next-step">A proxima etapa e validar com o contador os dados fiscais por produto e por operacao, completar o cadastro de destinatarios e substituir/ajustar o gerador antes de habilitar qualquer transmissao. Use homologacao; nao envie certificado ou senha pelo chat.</p>
+        </section>
+      </>}
     </>
   )
 }
@@ -1104,6 +2208,37 @@ async function downloadTemplate() {
   await xlsx.toFile('modelo_produtos.xlsx')
 }
 
+function parseProductImportResult(value: unknown): {
+  importedRows: number
+  skippedRows: number
+  errorRows: Array<{ row: number; reason: string }>
+} | null {
+  if (!value || typeof value !== 'object') return null
+  const result = value as Record<string, unknown>
+  if (
+    typeof result.imported_rows !== 'number' ||
+    !Number.isInteger(result.imported_rows) ||
+    typeof result.skipped_rows !== 'number' ||
+    !Number.isInteger(result.skipped_rows) ||
+    typeof result.error_rows !== 'number' ||
+    !Number.isInteger(result.error_rows) ||
+    !Array.isArray(result.errors)
+  ) return null
+  const errorRows = result.errors.flatMap((entry: unknown) => {
+    if (!entry || typeof entry !== 'object') return []
+    const error = entry as Record<string, unknown>
+    return typeof error.row === 'number' && typeof error.reason === 'string'
+      ? [{ row: error.row, reason: error.reason }]
+      : []
+  })
+  if (errorRows.length !== result.error_rows) return null
+  return {
+    importedRows: result.imported_rows,
+    skippedRows: result.skipped_rows,
+    errorRows,
+  }
+}
+
 function ImportModal({ close }: { close: () => void }) {
   const [rows, setRows] = useState<Record<string, unknown>[]>([])
   const [filename, setFilename] = useState('')
@@ -1168,83 +2303,27 @@ function ImportModal({ close }: { close: () => void }) {
     setError('')
     setResult('')
     setFailedRows([])
-    const { data: membership } = await supabase.from('store_members').select('store_id').limit(1).maybeSingle()
-    if (!membership) {
-      setError('Estabelecimento não encontrado.')
+    try {
+      const { data, error: importError } = await supabase.rpc('import_products', {
+        p_filename: filename,
+        p_rows: rows,
+      })
+      if (importError) {
+        setError(importError.message)
+        return
+      }
+      const result = parseProductImportResult(data)
+      if (!result) {
+        setError('O servidor retornou um resultado de importação inválido.')
+        return
+      }
+      setFailedRows(result.errorRows)
+      setResult(`${result.importedRows} importado(s), ${result.skippedRows} ignorado(s), ${result.errorRows.length} com erro.`)
+    } catch (importError) {
+      setError(importError instanceof Error ? importError.message : 'Não foi possível importar os produtos.')
+    } finally {
       setImporting(false)
-      return
     }
-    let imported = 0
-    let skipped = 0
-    let failed = 0
-    for (const row of rows) {
-      const name = String(row.nome || '').trim()
-      const barcode = String(row.codigo_barras || '').trim() || null
-      if (!name) {
-        failed++
-        setFailedRows(current => [...current, { row: Number(row.__rownum__ || failed), reason: 'Nome obrigatório' }])
-        continue
-      }
-      if (barcode) {
-        const { data: existing } = await supabase.from('products').select('id').eq('store_id', membership.store_id).eq('barcode', barcode).maybeSingle()
-        if (existing) {
-          skipped++
-          continue
-        }
-      }
-      const categoryName = String(row.categoria || '').trim()
-      const brandName = String(row.marca || '').trim()
-      let categoryId: string | null = null
-      let brandId: string | null = null
-      if (categoryName) {
-        const { data } = await supabase.from('categories').upsert({ store_id: membership.store_id, name: categoryName }, { onConflict: 'store_id,name' }).select('id').single()
-        categoryId = data?.id || null
-      }
-      if (brandName) {
-        const { data } = await supabase.from('brands').upsert({ store_id: membership.store_id, name: brandName }, { onConflict: 'store_id,name' }).select('id').single()
-        brandId = data?.id || null
-      }
-      const weighed = ['1','true','sim','s','kg'].includes(String(row.produto_pesavel || '').toLowerCase())
-      const initialStock = Number(row.estoque_inicial || 0)
-      if (!Number.isFinite(initialStock) || initialStock < 0) {
-        failed++
-        setFailedRows(current => [...current, { row: failed, reason: 'Estoque inicial inválido' }])
-        continue
-      }
-      const payload = {
-        store_id: membership.store_id,
-        name,
-        description: String(row.descricao || '').trim() || null,
-        barcode,
-        category_id: categoryId,
-        brand_id: brandId,
-        unit: weighed ? 'KG' : String(row.unidade || 'UN').trim().toUpperCase(),
-        cost_price: Number(row.preco_custo || 0),
-        sale_price: Number(row.preco_venda || 0),
-        stock: 0,
-        minimum_stock: Number(row.estoque_minimo || 0),
-        is_weighed: weighed,
-        status: 'active',
-      }
-      const { data, error: insertError } = await supabase.from('products').insert(payload).select('id').single()
-      if (insertError) {
-        failed++
-        setFailedRows(current => [...current, { row: failed, reason: insertError.message }])
-      }
-      else {
-        imported++
-        await supabase.from('product_fiscal').upsert({
-          product_id: data.id,
-          ncm: String(row.ncm || '').trim() || null,
-          cest: String(row.cest || '').trim() || null,
-          cfop: String(row.cfop || '').trim() || null,
-          tax_status: String(row.cst_csosn || '').trim() || null,
-        }, { onConflict: 'product_id' })
-        if (initialStock !== 0) await supabase.rpc('adjust_product_stock', { p_product_id: data.id, p_quantity: initialStock, p_reason: 'Estoque inicial da importação' })
-      }
-    }
-    setResult(`${imported} importado(s), ${skipped} ignorado(s), ${failed} com erro.`)
-    setImporting(false)
   }
 
   function exportErrors() {
@@ -1450,7 +2529,10 @@ function AuthenticatedApp({ user }: { user: User }) {
   let content
   if (page === 'Dashboard') content = <Dashboard/>
   else if (page === 'Produtos') content = <Products openImport={()=>setImportOpen(true)}/>
+  else if (page === 'Fornecedores') content = <SuppliersPage/>
+  else if (page === 'Compras') content = <PurchasesPage/>
   else if (page === 'Vendas') content = <PDV/>
+  else if (page === 'Financeiro') content = <FinancePage/>
   else if (page === 'Estoque') content = <StockPage/>
   else if (page === 'Relatórios') content = <ReportsPage/>
   else if (page === 'Equipamentos') content = <Equipment/>
