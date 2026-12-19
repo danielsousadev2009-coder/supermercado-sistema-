@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import {
-  BarChart3, Bell, ChevronDown, CircleCheck, CloudUpload, Download,
+  BarChart3, ChevronDown, CircleCheck, CloudUpload, Download,
   Edit3, Filter, Home, Package, Printer, Scale, Search, Settings,
   ShoppingCart, Trash2, TrendingUp, Warehouse, Plus, ScanLine,
   X, Users, CreditCard, Monitor, ChevronRight, Building2, Receipt, Wallet,
@@ -13,7 +13,7 @@ import writeXlsxFile from 'write-excel-file/browser'
 import Papa from 'papaparse'
 import './App.css'
 
-type Page = 'Dashboard' | 'Produtos' | 'Perfil Tributário' | 'Fornecedores' | 'Compras' | 'Estoque' | 'Vendas' | 'Financeiro' | 'Relatórios' | 'Equipamentos' | 'Configurações' | 'Integração Fiscal' | 'Ajuda'
+type Page = 'Dashboard' | 'Produtos' | 'Perfil Tributário' | 'Vendas' | 'Configurações' | 'Integração Fiscal'
 
 declare global {
   interface Window {
@@ -95,16 +95,9 @@ const navItems: { label: Page; icon: typeof Home }[] = [
   { label: 'Dashboard', icon: Home },
   { label: 'Produtos', icon: Package },
   { label: 'Perfil Tributário', icon: Receipt },
-  { label: 'Fornecedores', icon: Building2 },
-  { label: 'Compras', icon: Receipt },
-  { label: 'Estoque', icon: Warehouse },
   { label: 'Vendas', icon: CreditCard },
-  { label: 'Financeiro', icon: Wallet },
-  { label: 'Relatórios', icon: BarChart3 },
-  { label: 'Equipamentos', icon: Printer },
   { label: 'Configurações', icon: Settings },
   { label: 'Integração Fiscal', icon: CreditCard },
-  { label: 'Ajuda', icon: Users },
 ]
 
 
@@ -536,7 +529,7 @@ function Dashboard() {
       <div className="dashboard-grid">
         <section className="panel chart-panel"><div className="panel-head"><h2>Vendas dos Últimos 7 Dias</h2><span>{salesTotal === null ? 'Carregando' : salesTotal.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}</span></div><div className="chart empty-chart">{recentSales.length ? <><CreditCard size={38}/><strong>{recentSales.length} venda(s) recente(s)</strong><small>Valores atualizados pelo PDV.</small></> : <><BarChart3 size={38}/><strong>Nenhuma venda registrada</strong><small>O gráfico será preenchido pelo módulo de PDV.</small></>}</div></section>
         <section className="panel best-panel"><div className="panel-head"><h2>Vendas Recentes</h2><span>Ver vendas</span></div>{recentSales.length ? <div className="best-list">{recentSales.map((sale, index) => <div key={sale.number}><b>{index + 1}</b><span className="product-thumb">🧾</span><strong>{sale.number}</strong><em>{Number(sale.total).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}</em></div>)}</div> : <div className="table-empty">Nenhuma venda encontrada.</div>}</section>
-        <section className="panel status-panel"><h2>Status da Loja</h2><div className="status-main"><span><CircleCheck size={42} /></span><strong>Sistema operacional</strong><small>Supabase conectado.<br/>Equipamentos aguardando teste.</small></div><div className="status-update"><span><Settings size={17}/></span><div><strong>Configuração</strong><small>Usuário autenticado</small></div></div></section>
+        <section className="panel status-panel"><h2>Status da Loja</h2><div className="status-main"><span><CircleCheck size={42} /></span><strong>Sistema operacional</strong><small>Supabase conectado.<br/>Módulos essenciais disponíveis.</small></div><div className="status-update"><span><Settings size={17}/></span><div><strong>Configuração</strong><small>Usuário autenticado</small></div></div></section>
       </div>
     </>
   )
@@ -1253,7 +1246,7 @@ type Supplier = {
   is_active: boolean
 }
 
-function SuppliersPage() {
+export function _SuppliersPage() {
   const [suppliers, setSuppliers] = useState<Supplier[]>([])
   const [storeId, setStoreId] = useState('')
   const [search, setSearch] = useState('')
@@ -1406,7 +1399,7 @@ function formatBrl(value: number) {
   return value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })
 }
 
-function PurchasesPage() {
+export function _PurchasesPage() {
   const [suppliers, setSuppliers] = useState<Supplier[]>([])
   const [products, setProducts] = useState<PurchaseProduct[]>([])
   const [purchases, setPurchases] = useState<PurchaseRow[]>([])
@@ -1594,7 +1587,7 @@ type ReceivableRow = {
   sales: { number: string } | null
 }
 
-function FinancePage() {
+export function _FinancePage() {
   const [payables, setPayables] = useState<PayableRow[]>([])
   const [receivables, setReceivables] = useState<ReceivableRow[]>([])
   const [amounts, setAmounts] = useState<Record<string, string>>({})
@@ -1748,7 +1741,7 @@ function FinancePage() {
   </>
 }
 
-function Equipment() {
+export function _Equipment() {
   const [bridgeStatus, setBridgeStatus] = useState<'online'|'offline'|'checking'>('checking')
   const [bridgePort, setBridgePort] = useState<number | null>(null)
   const [bridgeError, setBridgeError] = useState('')
@@ -3640,7 +3633,7 @@ function FiscalPage() {
   )
 }
 
-function StockPage() {
+export function _StockPage() {
   const [products, setProducts] = useState<Product[]>([])
   const [loading, setLoading] = useState(true)
   async function loadStock() {
@@ -3678,7 +3671,7 @@ function StockPage() {
   return <><div className="title-row"><div><span className="title-icon"><Warehouse size={21}/></span><div><h1>Estoque</h1><p>Posição atual dos produtos</p></div></div><button className="period" onClick={()=>void loadStock()}><Settings size={14}/> Atualizar</button></div><section className="panel report-panel"><table><thead><tr><th>Produto</th><th>Categoria</th><th>Estoque</th><th>Mínimo</th><th>Situação</th><th>Ação</th></tr></thead><tbody>{loading ? <tr><td colSpan={6}>Carregando...</td></tr> : products.map(product => <tr key={product.id}><td>{product.name}</td><td>{product.categories?.name || '-'}</td><td>{Number(product.stock).toLocaleString('pt-BR')}</td><td>{Number(product.minimum_stock).toLocaleString('pt-BR')}</td><td><span className={`status ${Number(product.stock) <= Number(product.minimum_stock) ? 'low' : 'active'}`}>{Number(product.stock) <= Number(product.minimum_stock) ? 'Baixo' : 'Normal'}</span></td><td><button className="table-action" onClick={()=>void adjustStock(product)} title="Ajustar estoque"><Edit3 size={15}/></button></td></tr>)}</tbody></table>{!loading && products.length === 0 && <div className="table-empty">Nenhum produto cadastrado.</div>}</section></>
 }
 
-function ReportsPage() {
+export function _ReportsPage() {
   const [sales, setSales] = useState<Array<{id:string;number:string;total:number;created_at:string}>>([])
   const [loading, setLoading] = useState(true)
   useEffect(() => {
@@ -3703,23 +3696,7 @@ function ReportsPage() {
   return <><div className="title-row"><div><span className="title-icon"><BarChart3 size={21}/></span><div><h1>Relatórios</h1><p>Vendas realizadas</p></div></div><button className="period" onClick={exportSales}><Download size={14}/> Exportar CSV</button></div><section className="panel report-panel"><div className="report-summary"><span>Total vendido</span><strong>{total.toLocaleString('pt-BR',{style:'currency',currency:'BRL'})}</strong><small>{sales.length} venda(s)</small></div><table><thead><tr><th>Venda</th><th>Data</th><th>Total</th></tr></thead><tbody>{loading ? <tr><td colSpan={3}>Carregando...</td></tr> : sales.map(sale => <tr key={sale.id}><td>{sale.number}</td><td>{new Date(sale.created_at).toLocaleString('pt-BR')}</td><td>{Number(sale.total).toLocaleString('pt-BR',{style:'currency',currency:'BRL'})}</td></tr>)}</tbody></table>{!loading && sales.length === 0 && <div className="table-empty">Nenhuma venda encontrada.</div>}</section></>
 }
 
-function Placeholder({ page, setPage }: { page: Page; setPage: (page: Page) => void }) {
-  if (page === 'Ajuda') {
-    return (
-      <>
-        <div className="title-row"><div><span className="title-icon"><Users size={21}/></span><div><h1>Ajuda</h1><p>Suporte e atendimento</p></div></div></div>
-        <section className="panel support-panel">
-          <div className="support-icon"><Users size={38}/></div>
-          <h2>Precisa de ajuda?</h2>
-          <p>Entre em contato com o suporte pelo WhatsApp.</p>
-          <a className="support-button" href="https://wa.me/5599992137551" target="_blank" rel="noreferrer">
-            <Bell size={16}/> Entrar em contato: +55 99 99213-7551
-          </a>
-        </section>
-      </>
-    )
-  }
-
+function Placeholder({ setPage }: { setPage: (page: Page) => void }) {
   return (
     <>
       <div className="title-row"><div><span className="title-icon"><Settings size={21}/></span><div><h1>Configurações</h1><p>Configurações gerais da loja</p></div></div></div>
@@ -3727,21 +3704,6 @@ function Placeholder({ page, setPage }: { page: Page; setPage: (page: Page) => v
         <section className="panel settings-card">
           <span className="settings-icon"><Settings size={22}/></span>
           <div><h2>Dados da loja</h2><p>Nome, contato e endereço do estabelecimento.</p></div>
-          <button disabled>Em breve</button>
-        </section>
-        <section className="panel settings-card">
-          <span className="settings-icon"><Users size={22}/></span>
-          <div><h2>Usuários e permissões</h2><p>Controle de administradores e operadores.</p></div>
-          <button disabled>Em breve</button>
-        </section>
-        <section className="panel settings-card">
-          <span className="settings-icon"><Printer size={22}/></span>
-          <div><h2>Equipamentos</h2><p>Leitor, impressora e balança.</p></div>
-          <button onClick={() => setPage('Equipamentos')}>Gerenciar</button>
-        </section>
-        <section className="panel settings-card">
-          <span className="settings-icon"><CreditCard size={22}/></span>
-          <div><h2>Pagamentos</h2><p>Dinheiro, cartão e Pix.</p></div>
           <button disabled>Em breve</button>
         </section>
         <section className="panel settings-card">
@@ -4075,15 +4037,9 @@ function AuthenticatedApp({ user }: { user: User }) {
   if (page === 'Dashboard') content = <Dashboard/>
   else if (page === 'Produtos') content = <Products openImport={()=>setImportOpen(true)}/>
   else if (page === 'Perfil Tributário') content = <ProductNfeProfilesPage onOpenIssuerSettings={() => setPage('Integração Fiscal')}/>
-  else if (page === 'Fornecedores') content = <SuppliersPage/>
-  else if (page === 'Compras') content = <PurchasesPage/>
   else if (page === 'Vendas') content = <PDV/>
-  else if (page === 'Financeiro') content = <FinancePage/>
-  else if (page === 'Estoque') content = <StockPage/>
-  else if (page === 'Relatórios') content = <ReportsPage/>
-  else if (page === 'Equipamentos') content = <Equipment/>
+  else if (page === 'Configurações') content = <Placeholder setPage={setPage}/>
   else if (page === 'Integração Fiscal') content = <FiscalPage/>
-  else content = <Placeholder page={page} setPage={setPage}/>
   return <div className="app"><Sidebar page={page} setPage={setPage} user={user}/><main><div className="content">{content}</div></main>{importOpen && <ImportModal close={()=>setImportOpen(false)}/>}</div>
 }
 
