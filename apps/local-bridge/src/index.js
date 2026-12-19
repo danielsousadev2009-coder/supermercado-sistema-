@@ -64,7 +64,9 @@ app.get('/health', (_req, res) => {
   const printers = process.platform === 'win32'
   res.json({
     status: 'online',
+    bridge: 'legacy-peripherals',
     version: '0.1.1',
+    fiscal: false,
     printer: printers ? 'detectable' : 'unsupported_platform',
     scale: 'not_detected',
   })

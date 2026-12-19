@@ -1,15 +1,281 @@
 const forge = require('node-forge')
 const https = require('node:https')
+const { createHash } = require('node:crypto')
+const nfeSignatureDiagnostic = require('./nfe-signature-diagnostic.cjs')
 const {
   validateCertificate,
   createFiscalProvider,
   NfeDistribuicaoProvider,
   isCnpjValid,
 } = require('@adatechnology/fiscal-provider')
+const {
+  DefaultXmlBuilder,
+  NFeCore,
+  NodeHttpSefazTransport,
+  verificarAssinatura,
+  getSefazUrl,
+} = require('@brasil-fiscal/nfe')
 
 const NFE_DISTRIBUTION_ENDPOINTS = {
   homologacao: 'https://hom1.nfe.fazenda.gov.br/NFeDistribuicaoDFe/NFeDistribuicaoDFe.asmx',
   producao: 'https://www1.nfe.fazenda.gov.br/NFeDistribuicaoDFe/NFeDistribuicaoDFe.asmx',
+}
+const NFE_MA_HOMOLOGATION_STATUS_ENDPOINT = getSefazUrl(
+  'MA',
+  'homologacao',
+  'NFeStatusServico',
+)
+
+function xmlElement(xml, name) {
+  return new RegExp(`<${name}\\b[^>]*>[\\s\\S]*?</${name}>`).exec(xml)?.[0] || null
+}
+
+function xmlValue(xml, name) {
+  return new RegExp(`<${name}\\b[^>]*>([^<]*)</${name}>`).exec(xml)?.[1]?.trim() || null
+}
+
+function validNfeAccessKeyCheckDigit(accessKey) {
+  const body = accessKey.slice(0, 43)
+  let weight = 2
+  let sum = 0
+  for (let index = body.length - 1; index >= 0; index -= 1) {
+    sum += Number(body[index]) * weight
+    weight = weight === 9 ? 2 : weight + 1
+  }
+  const remainder = sum % 11
+  const checkDigit = remainder < 2 ? 0 : 11 - remainder
+  return Number(accessKey[43]) === checkDigit
+}
+
+function createVerifiedSefazTransport() {
+  return new NodeHttpSefazTransport({ rejectUnauthorized: true })
+}
+
+function createForgeNfeCertificateProvider(certificadoBase64, certificadoSenha) {
+  return {
+    async load() {
+      let p12
+      let certificate
+      let privateKey
+      try {
+        const pfxDer = forge.util.decode64(certificadoBase64)
+        const pfxAsn1 = forge.asn1.fromDer(pfxDer)
+        p12 = forge.pkcs12.pkcs12FromAsn1(pfxAsn1, certificadoSenha)
+        const keyBags = p12.getBags({ bagType: forge.pki.oids.pkcs8ShroudedKeyBag })
+        const keyBag = keyBags[forge.pki.oids.pkcs8ShroudedKeyBag]?.[0]
+        privateKey = keyBag?.key
+        const certBags = p12.getBags({ bagType: forge.pki.oids.certBag })
+        certificate = certBags[forge.pki.oids.certBag]?.find(
+          bag => bag.cert?.publicKey &&
+            keyBag?.key &&
+            bag.cert.publicKey.n?.compareTo(keyBag.key.n) === 0 &&
+            bag.cert.publicKey.e?.compareTo(keyBag.key.e) === 0,
+        )?.cert
+      } catch {
+        throw new Error('Não foi possível abrir o certificado A1 local. Verifique o arquivo PFX/P12 e a senha.')
+      }
+      if (!privateKey || !certificate) {
+        throw new Error('O certificado A1 não contém uma chave privada e certificado público compatíveis.')
+      }
+      const notAfter = certificate.validity.notAfter
+      if (!notAfter || notAfter.getTime() < Date.now()) {
+        throw new Error('O certificado A1 está expirado.')
+      }
+      return {
+        pfx: Buffer.from(certificadoBase64, 'base64'),
+        password: certificadoSenha,
+        notAfter,
+        privateKey: forge.pki.privateKeyToPem(privateKey),
+        certPem: forge.pki.certificateToPem(certificate),
+      }
+    },
+  }
+}
+
+function classifyNfeConnectionError(error) {
+  const causes = []
+  for (let current = error, depth = 0; current && depth < 4; current = current.cause, depth += 1) {
+    causes.push({
+      code: String(current.code || '').toUpperCase(),
+      message: String(current.message || ''),
+    })
+  }
+  const codes = causes.map(cause => cause.code)
+  const messages = causes.map(cause => cause.message).join(' ').toLowerCase()
+
+  if (codes.some(code => /ERR_TLS|ERR_SSL|^CERT_|SELF_SIGNED_CERT|UNABLE_TO_VERIFY/.test(code))) {
+    return 'tls'
+  }
+  if (codes.some(code => [
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'ECONNREFUSED',
+    'ECONNRESET',
+    'ETIMEDOUT',
+    'EHOSTUNREACH',
+    'ENETUNREACH',
+    'ECONNABORTED',
+  ].includes(code))) {
+    return 'network'
+  }
+  if (/safeStorage|armazenamento criptografado|chaveiro|decrypt|ciphertext|descriptograf/.test(messages)) return 'local_storage'
+  if (/pfx|p12|pkcs12|private key|certificate|certificado|senha/.test(messages)) return 'certificate'
+  if (/sefaz|soap|cstat|webservice/.test(messages)) return 'sefaz'
+  return 'unknown'
+}
+
+function isNfeStatusServiceAvailable(result) {
+  return String(result?.cStat) === '107' && result?.emOperacao === true
+}
+
+function buildNfeConnectionDiagnostic({
+  certificateStatus = 'not_checked',
+  tlsStatus = 'not_tested',
+  serviceStatus = 'not_tested',
+  sefazStatus = null,
+  errorCategory = null,
+} = {}) {
+  return {
+    model: '55',
+    environment: 'homologacao',
+    endpoint: NFE_MA_HOMOLOGATION_STATUS_ENDPOINT,
+    checks: [
+      { name: 'Certificado A1 local', status: certificateStatus },
+      { name: 'TLS/mTLS', status: tlsStatus },
+      { name: 'Serviço de status SEFAZ', status: serviceStatus, cStat: sefazStatus },
+      { name: 'Credenciamento NF-e 55', status: 'not_verified' },
+    ],
+    errorCategory,
+    sideEffects: {
+      nfeTransmitted: false,
+      numberReserved: false,
+      fiscalDataChanged: false,
+      authorizationChanged: false,
+    },
+  }
+}
+
+function validateSefazAuthorizationResult({
+  signedXml,
+  authorizedXml,
+  accessKey,
+  protocol,
+  sefazStatus,
+  environment = 'homologacao',
+  issuerCnpj,
+  series,
+  number,
+}) {
+  const fail = error => ({ valid: false, error })
+  if (environment !== 'homologacao') return fail('A autorização não está no ambiente de homologação.')
+  if (!/^\d{44}$/.test(String(accessKey || '')) || !validNfeAccessKeyCheckDigit(accessKey)) {
+    return fail('A chave de acesso NF-e é inválida.')
+  }
+  if (!/^\d+$/.test(String(protocol || '')) || !['100', '150'].includes(String(sefazStatus))) {
+    return fail('O retorno da SEFAZ não contém protocolo ou status de autorização válido.')
+  }
+  if (typeof signedXml !== 'string' || typeof authorizedXml !== 'string' ||
+      !/<nfeProc\b/.test(authorizedXml)) {
+    return fail('A resposta não contém XML protocolado pela SEFAZ.')
+  }
+
+  const signedNfe = xmlElement(signedXml, 'NFe')
+  const authorizedNfe = xmlElement(authorizedXml, 'NFe')
+  const signedInfo = xmlElement(signedNfe || '', 'infNFe')
+  const authorizedInfo = xmlElement(authorizedNfe || '', 'infNFe')
+  const protocolXml = xmlElement(authorizedXml, 'protNFe')
+  const protocolInfo = xmlElement(protocolXml || '', 'infProt')
+  const issuerXml = xmlElement(signedInfo || '', 'emit')
+  const identificationXml = xmlElement(signedInfo || '', 'ide')
+  if (!signedNfe || !authorizedNfe || !signedInfo || !authorizedInfo ||
+      !protocolInfo || !issuerXml || !identificationXml) {
+    return fail('O XML assinado ou o protocolo da SEFAZ está incompleto.')
+  }
+  if (signedNfe !== authorizedNfe) {
+    return fail('O XML da NF-e autorizada diverge do XML assinado transmitido.')
+  }
+
+  const signature = verificarAssinatura(signedXml)
+  if (!signature.valida || !signature.certificado?.documento) {
+    return fail(`A assinatura da NF-e não é válida: ${signature.motivo || 'certificado sem CNPJ'}.`)
+  }
+  const now = Date.now()
+  if (signature.certificado.validoDe.getTime() > now || signature.certificado.validoAte.getTime() < now) {
+    return fail('O certificado da assinatura da NF-e está fora do período de validade.')
+  }
+
+  const keyCnpj = accessKey.slice(6, 20)
+  const keyModel = accessKey.slice(20, 22)
+  const keySeries = Number(accessKey.slice(22, 25))
+  const keyNumber = Number(accessKey.slice(25, 34))
+  const signedId = signedInfo.match(/\bId="NFe(\d{44})"/)?.[1]
+  const signedCnpj = xmlValue(issuerXml, 'CNPJ')?.replace(/\D/g, '')
+  const signedSeries = Number(xmlValue(identificationXml, 'serie'))
+  const signedNumber = Number(xmlValue(identificationXml, 'nNF'))
+  const expectedCnpj = String(issuerCnpj || keyCnpj).replace(/\D/g, '')
+  if (signedId !== accessKey || keyModel !== '55' || keyCnpj !== expectedCnpj ||
+      signedCnpj !== expectedCnpj || signature.certificado.documento.replace(/\D/g, '') !== expectedCnpj) {
+    return fail('A chave, o XML assinado e o CNPJ do emitente não correspondem.')
+  }
+  if (keySeries !== signedSeries || keyNumber !== signedNumber ||
+      (series !== undefined && Number(series) !== signedSeries) ||
+      (number !== undefined && Number(number) !== signedNumber)) {
+    return fail('A série ou o número da NF-e não correspondem à numeração reservada.')
+  }
+  if (xmlValue(identificationXml, 'tpAmb') !== '2' ||
+      xmlValue(protocolInfo, 'tpAmb') !== '2' ||
+      xmlValue(identificationXml, 'mod') !== '55') {
+    return fail('A NF-e ou o protocolo não pertencem ao ambiente de homologação modelo 55.')
+  }
+  if (xmlValue(protocolInfo, 'chNFe') !== accessKey ||
+      xmlValue(protocolInfo, 'nProt') !== String(protocol) ||
+      xmlValue(protocolInfo, 'cStat') !== String(sefazStatus) ||
+      xmlValue(protocolInfo, 'digVal') !== signature.digestValue) {
+    return fail('O protocolo da SEFAZ não corresponde à chave, ao status ou ao conteúdo assinado.')
+  }
+  return { valid: true }
+}
+
+function createNfeAuthorizationAttestation({
+  documentId,
+  accessKey,
+  protocol,
+  sefazStatus,
+  authorizedAt,
+  signedXml,
+  authorizedXml,
+  danfe,
+  privateKeyPem,
+}) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(documentId || ''))) {
+    throw new Error('Documento reservado inválido para atestar autorização NF-e.')
+  }
+  const payload = {
+    version: 1,
+    documentId,
+    environment: 'homologacao',
+    accessKey,
+    protocol,
+    sefazStatus,
+    authorizedAt: authorizedAt || null,
+    signedXml,
+    authorizedXml,
+    danfeSha256: createHash('sha256').update(danfe).digest('hex'),
+  }
+  const digest = forge.md.sha256.create()
+  digest.update(JSON.stringify(payload), 'utf8')
+  const privateKey = forge.pki.privateKeyFromPem(privateKeyPem)
+  const signature = forge.util.encode64(privateKey.sign(digest))
+  return { payload, signature }
+}
+
+function privateKeyFromPfx(certificateBase64, password) {
+  const pfxAsn1 = forge.asn1.fromDer(forge.util.decode64(certificateBase64))
+  const p12 = forge.pkcs12.pkcs12FromAsn1(pfxAsn1, password)
+  const keyBags = p12.getBags({ bagType: forge.pki.oids.pkcs8ShroudedKeyBag })
+  const keyBag = keyBags[forge.pki.oids.pkcs8ShroudedKeyBag]?.[0]
+  if (!keyBag?.key) throw new Error('Não foi possível extrair a chave privada local para a atestação NF-e.')
+  return forge.pki.privateKeyToPem(keyBag.key)
 }
 
 function postMutualTlsSoap(endpoint, certificate, soapBody) {
@@ -84,52 +350,22 @@ function buildNfceXmlPlaceholder(sale) {
 
 function validateNfeConnectionRequest(body) {
   const input = body && typeof body === 'object' && !Array.isArray(body) ? body : {}
-  const required = [
-    'certificadoBase64',
-    'certificadoSenha',
-    'razaoSocial',
-    'uf',
-    'municipio',
-    'codigoMunicipio',
-    'cep',
-    'logradouro',
-    'numero',
-    'bairro',
-    'crt',
-  ]
-  const missing = required.filter(field => !input[field])
-  if (missing.length) {
-    return {
-      valid: false,
-      error: 'Informe os dados do emitente e o certificado A1 para testar a conexão.',
-      missing,
-    }
-  }
-
   const cnpj = String(input.cnpj || '').replace(/\D/g, '')
-  const serie = String(input.serie || '')
-  const numeroNf = Number(input.numeroNf)
-  const cep = String(input.cep).replace(/\D/g, '')
   if (input.environment !== 'homologacao') {
     return { valid: false, error: 'O teste de conexão NF-e está restrito à homologação.' }
   }
-  if (input.uf !== 'MA') {
+  if (String(input.uf || '').toUpperCase() !== 'MA') {
     return { valid: false, error: 'A conexão NF-e está configurada somente para emitentes do Maranhão (MA).' }
   }
-  if (!isCnpjValid(cnpj) || !/^[1-3]$/.test(String(input.crt)) ||
-      !/^\d{1,3}$/.test(serie) || Number(serie) < 1 ||
-      !Number.isSafeInteger(numeroNf) || numeroNf < 1 ||
-      !/^\d{7}$/.test(String(input.codigoMunicipio)) ||
-      !/^\d{8}$/.test(cep) || !/^[A-Z]{2}$/.test(String(input.uf))) {
-    return { valid: false, error: 'CNPJ, CRT, UF, código IBGE, CEP, série ou numeração inválidos.' }
+  if (!isCnpjValid(cnpj)) {
+    return { valid: false, error: 'Informe um CNPJ válido para conferir o certificado local.' }
   }
 
   return {
     valid: true,
     cnpj,
-    crt: String(input.crt),
-    serie,
-    numeroNf,
+    uf: 'MA',
+    environment: 'homologacao',
   }
 }
 
@@ -144,11 +380,8 @@ function validateNfeDistributionRequest(body) {
   if (uf !== 'MA') {
     return { valid: false, error: 'A sincronização DF-e está configurada somente para emitentes do Maranhão (MA).' }
   }
-  if (!isCnpjValid(cnpj) || !input.certificadoBase64 || !input.certificadoSenha) {
-    return { valid: false, error: 'Informe CNPJ válido, certificado A1 e senha.' }
-  }
-  if (typeof input.certificadoBase64 !== 'string' || input.certificadoBase64.length > 3 * 1024 * 1024) {
-    return { valid: false, error: 'O certificado enviado é inválido ou excede 2 MB.' }
+  if (!isCnpjValid(cnpj)) {
+    return { valid: false, error: 'Informe um CNPJ válido.' }
   }
   if (!/^\d{1,15}$/.test(ultNSU)) {
     return { valid: false, error: 'O último NSU deve conter até 15 dígitos.' }
@@ -162,12 +395,763 @@ function validateNfeDistributionRequest(body) {
   }
 }
 
+function objectValue(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null
+}
+
+function roundMoney(value) {
+  return Math.round((value + Number.EPSILON) * 100) / 100
+}
+
+function isCpfValid(value) {
+  const cpf = String(value || '').replace(/\D/g, '')
+  if (!/^\d{11}$/.test(cpf) || /^(\d)\1{10}$/.test(cpf)) return false
+  const calculateDigit = (length) => {
+    let total = 0
+    for (let index = 0; index < length; index += 1) {
+      total += Number(cpf[index]) * (length + 1 - index)
+    }
+    const remainder = (total * 10) % 11
+    return remainder === 10 ? 0 : remainder
+  }
+  return calculateDigit(9) === Number(cpf[9]) && calculateDigit(10) === Number(cpf[10])
+}
+
+function taxGroupForSale(group, amount, quantity, field, exemptCodes = []) {
+  const profile = objectValue(group)
+  if (!profile || !profile.cst) return { error: `${field}.cst` }
+  const cst = String(profile.cst)
+  const clean = { ...profile }
+  delete clean.baseCalculo
+  delete clean.valor
+  if (exemptCodes.includes(cst)) return { value: { cst } }
+
+  if (cst === '03' && ['pis', 'cofins'].includes(String(field).toLowerCase())) {
+    const rate = profile.aliquotaPorUnidade === null || profile.aliquotaPorUnidade === undefined ||
+      profile.aliquotaPorUnidade === ''
+      ? Number.NaN
+      : Number(profile.aliquotaPorUnidade)
+    if (!Number.isFinite(rate) || rate < 0) return { error: `${field}.aliquotaPorUnidade` }
+    return {
+      value: {
+        ...clean,
+        cst,
+        quantidade: quantity,
+        aliquotaPorUnidade: rate,
+        valor: roundMoney(quantity * rate),
+      },
+    }
+  }
+
+  const rate = profile.aliquota === null || profile.aliquota === undefined || profile.aliquota === ''
+    ? Number.NaN
+    : Number(profile.aliquota)
+  if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
+    return { error: `${field}.aliquota` }
+  }
+  const reduction = Number(profile.percentualReducaoBase || 0)
+  if (!Number.isFinite(reduction) || reduction < 0 || reduction > 100) {
+    return { error: `${field}.percentualReducaoBase` }
+  }
+  const baseCalculo = roundMoney(amount * (1 - reduction / 100))
+  return {
+    value: {
+      ...clean,
+      cst,
+      baseCalculo,
+      aliquota: rate,
+      valor: roundMoney(baseCalculo * rate / 100),
+      ...(reduction ? { percentualReducaoBase: reduction } : {}),
+    },
+  }
+}
+
+function taxStGroupForSale(group, amount, quantity, field) {
+  const profile = objectValue(group)
+  if (!profile) return {}
+  const percentage = profile.aliquota === null || profile.aliquota === undefined || profile.aliquota === ''
+    ? Number.NaN
+    : Number(profile.aliquota)
+  const perUnit = profile.aliquotaPorUnidade === null || profile.aliquotaPorUnidade === undefined ||
+    profile.aliquotaPorUnidade === ''
+    ? Number.NaN
+    : Number(profile.aliquotaPorUnidade)
+  if (Number.isFinite(percentage) && percentage >= 0 && percentage <= 100) {
+    return {
+      value: {
+        baseCalculo: amount,
+        aliquota: percentage,
+        valor: roundMoney(amount * percentage / 100),
+        ...(profile.compoeTotal === undefined ? {} : { compoeTotal: Number(profile.compoeTotal) }),
+      },
+    }
+  }
+  if (Number.isFinite(perUnit) && perUnit >= 0) {
+    return {
+      value: {
+        quantidade: quantity,
+        aliquotaPorUnidade: perUnit,
+        valor: roundMoney(quantity * perUnit),
+        ...(profile.compoeTotal === undefined ? {} : { compoeTotal: Number(profile.compoeTotal) }),
+      },
+    }
+  }
+  return { error: `${field}.aliquota ou ${field}.aliquotaPorUnidade` }
+}
+
+function buildNfeProductFromSaleItem(item, index, lineDiscount, crt, requiresIcmsUfDest) {
+  const profile = objectValue(item.product?.product_nfe_sales_profiles)
+    || (Array.isArray(item.product?.product_nfe_sales_profiles)
+      ? objectValue(item.product.product_nfe_sales_profiles[0])
+      : null)
+  const missing = []
+  if (!profile) return { missing: [`${item.name}: perfil fiscal da venda`] }
+  if (!/^\d{8}$/.test(String(profile.ncm || ''))) missing.push(`${item.name}: NCM`)
+  if (!/^\d{4}$/.test(String(profile.cfop || ''))) missing.push(`${item.name}: CFOP`)
+  if (!/^[0-8]$/.test(String(profile.origin || ''))) missing.push(`${item.name}: origem da mercadoria`)
+
+  const amount = roundMoney(Number(item.total) - lineDiscount)
+  const quantity = Number(item.quantity)
+  const icmsProfile = objectValue(profile.icms)
+  const usesCsosn = crt === 1 || crt === 2
+  const icmsCode = usesCsosn ? icmsProfile?.csosn : icmsProfile?.cst
+  if (!icmsCode) missing.push(`${item.name}: ${usesCsosn ? 'ICMS.csosn' : 'ICMS.cst'} conforme CRT ${crt}`)
+  const noIcmsCodes = usesCsosn ? ['102', '103', '300', '400'] : ['40', '41', '50']
+  let icms = null
+  if (icmsProfile && icmsCode) {
+    const tax = { ...icmsProfile, origem: Number(profile.origin) }
+    delete tax.cst
+    delete tax.csosn
+    if (usesCsosn) tax.csosn = String(icmsCode)
+    else tax.cst = String(icmsCode)
+    if (noIcmsCodes.includes(String(icmsCode))) {
+      delete tax.baseCalculo
+      delete tax.valor
+      icms = tax
+    } else if (
+      (usesCsosn && String(icmsCode) !== '900') ||
+      (!usesCsosn && !['00', '20'].includes(String(icmsCode)))
+    ) {
+      missing.push(`${item.name}: ICMS ${icmsCode} exige regra de cálculo específica; informe o tratamento fiscal adequado antes de transmitir`)
+    } else {
+      const rate = icmsProfile.aliquota === null || icmsProfile.aliquota === undefined || icmsProfile.aliquota === ''
+        ? Number.NaN
+        : Number(icmsProfile.aliquota)
+      if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
+        missing.push(`${item.name}: ICMS.aliquota`)
+      } else {
+        const reduction = Number(icmsProfile.percentualReducaoBase || 0)
+        if (!Number.isFinite(reduction) || reduction < 0 || reduction > 100) {
+          missing.push(`${item.name}: ICMS.percentualReducaoBase`)
+        } else {
+          const baseCalculo = roundMoney(amount * (1 - reduction / 100))
+          icms = {
+            ...tax,
+            origem: Number(profile.origin),
+            baseCalculo,
+            aliquota: rate,
+            valor: roundMoney(baseCalculo * rate / 100),
+          }
+        }
+      }
+    }
+  }
+
+  const icmsUfDest = objectValue(profile.icms_uf_dest)
+  if (requiresIcmsUfDest && !icmsUfDest) {
+    missing.push(`${item.name}: ICMS da UF de destino (ICMSUFDest)`)
+  }
+  if (requiresIcmsUfDest && icmsUfDest &&
+      (icmsUfDest.aliquotaInterna === undefined || icmsUfDest.aliquotaInterestadual === undefined)) {
+    missing.push(`${item.name}: ICMSUFDest.aliquotaInterna e aliquotaInterestadual`)
+  }
+
+  const pisResult = taxGroupForSale(profile.pis, amount, quantity, 'PIS', ['04', '05', '06', '07', '08', '09'])
+  const cofinsResult = taxGroupForSale(profile.cofins, amount, quantity, 'COFINS', ['04', '05', '06', '07', '08', '09'])
+  if (pisResult.error) missing.push(`${item.name}: ${pisResult.error}`)
+  if (cofinsResult.error) missing.push(`${item.name}: ${cofinsResult.error}`)
+  if (missing.length) return { missing }
+
+  const product = {
+    numero: index + 1,
+    codigo: String(item.product?.barcode || item.product_id),
+    descricao: String(item.name),
+    ncm: String(profile.ncm),
+    cfop: String(profile.cfop),
+    unidade: String(item.product?.unit || 'UN'),
+    quantidade: quantity,
+    valorUnitario: Number(item.unit_price),
+    valorTotal: Number(item.total),
+    ...(profile.cest ? { cest: String(profile.cest) } : {}),
+    ...(lineDiscount ? { valorDesconto: lineDiscount } : {}),
+    icms,
+    pis: pisResult.value,
+    cofins: cofinsResult.value,
+  }
+
+  const ipiProfile = objectValue(profile.ipi)
+  if (ipiProfile) {
+    const ipiResult = taxGroupForSale(ipiProfile, amount, quantity, 'IPI', ['03', '04', '05', '51', '52', '53', '54', '55'])
+    if (ipiResult.error) missing.push(`${item.name}: ${ipiResult.error}`)
+    else product.ipi = ipiResult.value
+  }
+  const ibsCbsProfile = objectValue(profile.ibs_cbs)
+  if (ibsCbsProfile) {
+    product.ibsCbs = {
+      ...ibsCbsProfile,
+      baseCalculo: amount,
+      ...(ibsCbsProfile.ibsUf ? {
+        ibsUf: { ...objectValue(ibsCbsProfile.ibsUf), valor: undefined },
+      } : {}),
+      ...(ibsCbsProfile.ibsMun ? {
+        ibsMun: { ...objectValue(ibsCbsProfile.ibsMun), valor: undefined },
+      } : {}),
+      ...(ibsCbsProfile.cbs ? {
+        cbs: { ...objectValue(ibsCbsProfile.cbs), valor: undefined },
+      } : {}),
+    }
+  }
+  if (icmsUfDest) product.icmsUfDest = icmsUfDest
+  if (profile.ii) {
+    missing.push(`${item.name}: II exige cálculo específico da operação de importação; não use valores da nota de compra`)
+  }
+  const selectiveTaxProfile = objectValue(profile.imposto_seletivo)
+  if (selectiveTaxProfile) {
+    const rate = selectiveTaxProfile.aliquota === null || selectiveTaxProfile.aliquota === undefined ||
+      selectiveTaxProfile.aliquota === ''
+      ? Number.NaN
+      : Number(selectiveTaxProfile.aliquota)
+    const specificRate = selectiveTaxProfile.aliquotaEspecifica === undefined
+      ? 0
+      : Number(selectiveTaxProfile.aliquotaEspecifica)
+    if (!selectiveTaxProfile.cst || !selectiveTaxProfile.cClassTrib ||
+        !selectiveTaxProfile.unidadeTributavel ||
+        !Number.isFinite(rate) || rate < 0 ||
+        !Number.isFinite(specificRate) || specificRate < 0) {
+      missing.push(`${item.name}: Imposto Seletivo exige CST, classificação, unidade e alíquotas aplicáveis`)
+    } else {
+      product.impostoSeletivo = {
+        ...selectiveTaxProfile,
+        baseCalculo: amount,
+        aliquota: rate,
+        quantidadeTributavel: quantity,
+        valor: roundMoney(amount * rate / 100 + quantity * specificRate),
+      }
+    }
+  }
+  const pisStResult = taxStGroupForSale(profile.pis_st, amount, quantity, `${item.name}: PIS-ST`)
+  const cofinsStResult = taxStGroupForSale(profile.cofins_st, amount, quantity, `${item.name}: COFINS-ST`)
+  if (pisStResult.error) missing.push(pisStResult.error)
+  else if (pisStResult.value) product.pisSt = pisStResult.value
+  if (cofinsStResult.error) missing.push(cofinsStResult.error)
+  else if (cofinsStResult.value) product.cofinsSt = cofinsStResult.value
+  return { product, missing }
+}
+
+function buildNfeHomologationPayload(input) {
+  const missing = []
+  const sale = objectValue(input?.sale) || {}
+  const company = objectValue(input?.company) || {}
+  const configuration = objectValue(input?.configuration) || {}
+  const recipient = objectValue(input?.recipient) || {}
+  const items = Array.isArray(sale.items) ? sale.items : []
+  const payments = Array.isArray(sale.payments) ? sale.payments : []
+  const issuerCnpj = String(company.cnpj || '').replace(/\D/g, '')
+  const recipientDocument = String(recipient.document || '').replace(/\D/g, '')
+  const crt = Number(configuration.crt)
+  const series = Number(configuration.series)
+  const number = Number(configuration.number)
+  const consumidorFinal = configuration.consumidorFinal === '' || configuration.consumidorFinal == null
+    ? Number.NaN
+    : Number(configuration.consumidorFinal)
+  const presencaComprador = configuration.presencaComprador === '' || configuration.presencaComprador == null
+    ? Number.NaN
+    : Number(configuration.presencaComprador)
+  const municipalityCode = String(company.municipalityCode || '')
+  const uf = String(company.uf || '').toUpperCase()
+  const recipientUf = String(recipient.uf || '').toUpperCase()
+  const totalItems = items.reduce((sum, item) => sum + Number(item.total || 0), 0)
+  const discount = Number(sale.discount || 0)
+  const saleTotal = Number(sale.total)
+  const paymentTotal = payments.reduce((sum, payment) => sum + Number(payment.amount || 0), 0)
+
+  if (configuration.environment !== 'homologacao') missing.push('ambiente homologacao')
+  if (!isCnpjValid(issuerCnpj)) missing.push('CNPJ válido do emitente')
+  if (!company.legalName) missing.push('razão social do emitente')
+  if (!company.stateRegistration) missing.push('inscrição estadual do emitente')
+  if (!company.street || !company.number || !company.neighborhood || !company.city) {
+    missing.push('endereço completo do emitente')
+  }
+  if (!/^\d{8}$/.test(String(company.postalCode || '').replace(/\D/g, ''))) {
+    missing.push('CEP do emitente')
+  }
+  if (!/^\d{7}$/.test(municipalityCode)) missing.push('código IBGE do município do emitente')
+  if (uf !== 'MA') missing.push('UF MA')
+  if (![1, 2, 3].includes(crt)) missing.push('CRT NF-e')
+  if (!Number.isInteger(series) || series < 1 || series > 999) missing.push('série NF-e')
+  if (!Number.isInteger(number) || number < 1) missing.push('número NF-e')
+  if (!sale.number || !items.length) missing.push('itens de uma venda concluída')
+  if (recipientDocument.length === 11 && !isCpfValid(recipientDocument)) {
+    missing.push('CPF válido do destinatário')
+  } else if (recipientDocument.length === 14 && !isCnpjValid(recipientDocument)) {
+    missing.push('CNPJ válido do destinatário')
+  } else if (![11, 14].includes(recipientDocument.length)) {
+    missing.push('CPF/CNPJ válido do destinatário')
+  }
+  if (!recipient.name || !recipient.street || !recipient.number || !recipient.neighborhood || !recipient.city) {
+    missing.push('endereço completo do destinatário')
+  }
+  if (!/^\d{8}$/.test(String(recipient.postalCode || '').replace(/\D/g, ''))) {
+    missing.push('CEP do destinatário')
+  }
+  if (!/^\d{7}$/.test(String(recipient.municipalityCode || ''))) missing.push('código IBGE do município do destinatário')
+  if (!/^[A-Z]{2}$/.test(recipientUf)) missing.push('UF do destinatário')
+  if (![1, 2, 9].includes(Number(recipient.indicatorIe))) missing.push('indicador de inscrição estadual do destinatário')
+  if (![0, 1].includes(consumidorFinal)) missing.push('indicador de consumidor final')
+  if (![0, 1, 2, 3, 4, 5, 9].includes(presencaComprador)) missing.push('presença do comprador')
+  if (!configuration.naturezaOperacao) missing.push('natureza da operação')
+  if (!payments.length) missing.push('formas de pagamento da venda')
+  if (!Number.isFinite(saleTotal) || !Number.isFinite(discount) ||
+      Math.abs(roundMoney(totalItems - discount) - roundMoney(saleTotal)) > 0.01) {
+    missing.push('totais da venda inconsistentes')
+  }
+  if (Math.abs(roundMoney(paymentTotal) - roundMoney(saleTotal)) > 0.01) {
+    missing.push('pagamentos da venda não correspondem ao total')
+  }
+
+  const products = []
+  const requiresIcmsUfDest = recipientUf !== uf && consumidorFinal === 1 && Number(recipient.indicatorIe) === 9
+  let discountAllocated = 0
+  items.forEach((item, index) => {
+    const lineDiscount = index === items.length - 1
+      ? roundMoney(discount - discountAllocated)
+      : roundMoney(totalItems ? discount * Number(item.total) / totalItems : 0)
+    discountAllocated = roundMoney(discountAllocated + lineDiscount)
+    const built = buildNfeProductFromSaleItem(item, index, lineDiscount, crt, requiresIcmsUfDest)
+    missing.push(...built.missing)
+    if (built.product) products.push(built.product)
+  })
+
+  if (missing.length) return { valid: false, missing: [...new Set(missing)] }
+
+  const paymentCodes = { cash: '01', credit: '03', debit: '04', pix: '17' }
+  const formasPagamento = payments.map(payment => {
+    const formaPagamento = paymentCodes[payment.method]
+    if (!formaPagamento) {
+      missing.push(`forma de pagamento não mapeada: ${String(payment.method)}`)
+      return null
+    }
+    return { formaPagamento, valor: Number(payment.amount) }
+  }).filter(Boolean)
+  if (missing.length) return { valid: false, missing: [...new Set(missing)] }
+
+  return {
+    valid: true,
+    cnpj: issuerCnpj,
+    serie: series,
+    numero: number,
+    nfe: {
+      identificacao: {
+        naturezaOperacao: String(configuration.naturezaOperacao),
+        tipoOperacao: 1,
+        destinoOperacao: recipientUf === uf ? 1 : 2,
+        finalidade: 1,
+        consumidorFinal,
+        presencaComprador,
+        uf,
+        municipio: municipalityCode,
+        serie: series,
+        numero: number,
+        dataEmissao: new Date(),
+        tipoEmissao: 1,
+        tipoImpressao: 1,
+        ambiente: 2,
+        modelo: '55',
+      },
+      emitente: {
+        cnpj: issuerCnpj,
+        razaoSocial: String(company.legalName),
+        inscricaoEstadual: String(company.stateRegistration),
+        regimeTributario: crt,
+        endereco: {
+          logradouro: String(company.street),
+          numero: String(company.number),
+          bairro: String(company.neighborhood),
+          codigoMunicipio: municipalityCode,
+          municipio: String(company.city),
+          uf,
+          cep: String(company.postalCode || '').replace(/\D/g, ''),
+        },
+      },
+      destinatario: {
+        ...(recipientDocument.length === 11 ? { cpf: recipientDocument } : { cnpj: recipientDocument }),
+        nome: String(recipient.name),
+        indicadorIE: Number(recipient.indicatorIe),
+        endereco: {
+          logradouro: String(recipient.street),
+          numero: String(recipient.number),
+          bairro: String(recipient.neighborhood),
+          codigoMunicipio: String(recipient.municipalityCode),
+          municipio: String(recipient.city),
+          uf: recipientUf,
+          cep: String(recipient.postalCode || '').replace(/\D/g, ''),
+        },
+      },
+      produtos: products,
+      transporte: { modalidadeFrete: 9 },
+      pagamento: { pagamentos: formasPagamento },
+      informacoesComplementares: `Venda ${String(sale.number)}.`,
+    },
+  }
+}
+
+function validateNfeHomologationRequest(body) {
+  const input = body && typeof body === 'object' && !Array.isArray(body) ? body : {}
+  const nfe = input.nfe && typeof input.nfe === 'object' && !Array.isArray(input.nfe)
+    ? input.nfe
+    : {}
+  const identification = nfe.identificacao || {}
+  const issuer = nfe.emitente || {}
+  const recipient = nfe.destinatario || {}
+  const missing = []
+
+  if (input.environment !== 'homologacao') missing.push('ambiente homologacao')
+  if (identification.modelo !== '55') missing.push('identificacao.modelo 55')
+  if (Number(identification.ambiente) !== 2) missing.push('identificacao.ambiente 2')
+  if (!Number.isInteger(Number(identification.serie)) || Number(identification.serie) < 1) {
+    missing.push('identificacao.serie')
+  }
+  if (!Number.isInteger(Number(identification.numero)) || Number(identification.numero) < 1) {
+    missing.push('identificacao.numero')
+  }
+  if (!identification.naturezaOperacao) missing.push('identificacao.naturezaOperacao')
+  if (!issuer.cnpj || !issuer.regimeTributario || !issuer.endereco) {
+    missing.push('emitente CNPJ, regime tributario e endereco')
+  }
+  if (issuer.cnpj && String(issuer.cnpj).replace(/\D/g, '').length !== 14) {
+    missing.push('emitente.cnpj valido')
+  }
+  if (!recipient.cpf && !recipient.cnpj) missing.push('destinatario.cpf ou destinatario.cnpj')
+  if (!recipient.nome || !recipient.endereco) {
+    missing.push('destinatario.nome e endereco')
+  }
+  if (!Array.isArray(nfe.produtos) || nfe.produtos.length === 0) {
+    missing.push('produtos')
+  } else {
+    nfe.produtos.forEach((product, index) => {
+      const label = `produtos[${index + 1}]`
+      if (!/^\d{8}$/.test(String(product.ncm || ''))) missing.push(`${label}.ncm`)
+      if (!/^\d{4}$/.test(String(product.cfop || ''))) missing.push(`${label}.cfop`)
+      if (!Number.isInteger(Number(product.icms?.origem)) || Number(product.icms?.origem) < 0 ||
+          Number(product.icms?.origem) > 8) {
+        missing.push(`${label}.icms.origem`)
+      }
+      if (!product.icms?.cst && !product.icms?.csosn) missing.push(`${label}.icms.cst ou csosn`)
+      if (!product.pis?.cst) missing.push(`${label}.pis.cst`)
+      if (!product.cofins?.cst) missing.push(`${label}.cofins.cst`)
+    })
+  }
+
+  if (missing.length) {
+    return {
+      valid: false,
+      error: 'Dados fiscais da venda incompletos.',
+      missing,
+    }
+  }
+
+  if (identification.uf !== 'MA' || issuer.endereco.uf !== 'MA') {
+    return {
+      valid: false,
+      error: 'A emissao NF-e de homologacao esta configurada somente para emitentes do Maranhao (MA).',
+    }
+  }
+
+  if (Number(issuer.regimeTributario) !== Number(input.crt)) {
+    return {
+      valid: false,
+      error: 'O regime tributario do XML diverge do CRT salvo na configuracao fiscal.',
+    }
+  }
+
+  try {
+    new DefaultXmlBuilder().build(nfe)
+  } catch (error) {
+    return {
+      valid: false,
+      error: error instanceof Error ? error.message : 'Dados fiscais invalidos para gerar NF-e.',
+    }
+  }
+
+  return {
+    valid: true,
+    nfe,
+    cnpj: String(issuer.cnpj).replace(/\D/g, ''),
+    serie: Number(identification.serie),
+    numero: Number(identification.numero),
+  }
+}
+
+async function emitNfeHomologation({
+  nfe,
+  documentId,
+  certificadoBase64,
+  certificadoSenha,
+  cnpj,
+}) {
+  if (!nfe || !certificadoBase64 || !certificadoSenha) {
+    throw new Error('NF-e de homologacao exige XML de venda e certificado A1 configurado localmente.')
+  }
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(documentId || ''))) {
+    throw new Error('Reserve uma numeração NF-e antes de transmitir.')
+  }
+  const certificate = validateCertificate(certificadoBase64, certificadoSenha)
+  if (!certificate.valid || !certificate.hasCnpj || !certificate.hasClientAuth) {
+    throw new Error('Certificado A1 invalido, sem CNPJ ou sem autenticacao TLS de cliente.')
+  }
+  const certificateCnpj = String(certificate.cnpj || '').replace(/\D/g, '')
+  if (!/^\d{14}$/.test(certificateCnpj) || certificateCnpj !== String(cnpj || '').replace(/\D/g, '')) {
+    throw new Error('O CNPJ do certificado nao corresponde ao emitente da NF-e.')
+  }
+
+  const xml = new DefaultXmlBuilder().build(nfe)
+  const transport = createVerifiedSefazTransport()
+  let signedXml = ''
+  const send = transport.send.bind(transport)
+  transport.send = async request => {
+    const match = request.xml.match(/<NFe\b[\s\S]*?<\/NFe>/)
+    if (match) {
+      signedXml = match[0]
+      const signedVerification = await nfeSignatureDiagnostic.verifyNfeSignatureDiagnostic({
+        signedXml,
+        expectedCnpj: certificateCnpj,
+        expectedEnvironment: 'homologacao',
+        expectedSeries: nfe.identificacao.serie,
+        expectedNumber: nfe.identificacao.numero,
+      })
+      if (!signedVerification.valid) {
+        throw new Error(`XML NF-e bloqueado antes da transmissao: ${signedVerification.error}`)
+      }
+    } else {
+      throw new Error('Nao foi possivel identificar o XML NF-e assinado antes da transmissao.')
+    }
+    return send(request)
+  }
+  const provider = NFeCore.create({
+    pfx: Buffer.from(certificadoBase64, 'base64'),
+    senha: certificadoSenha,
+    certificate: createForgeNfeCertificateProvider(certificadoBase64, certificadoSenha),
+    ambiente: 'homologacao',
+    uf: 'MA',
+    sincrono: true,
+    xmlBuilder: { build: () => xml },
+    transport,
+  })
+  const serviceStatus = await provider.statusServico({ modelo: '55' })
+  if (String(serviceStatus.cStat) !== '107' || !serviceStatus.emOperacao) {
+    return {
+      success: false,
+      status: 'sefaz_unavailable',
+      sefazStatus: serviceStatus.cStat,
+      message: serviceStatus.xMotivo,
+    }
+  }
+
+  let result
+  try {
+    result = await provider.transmitir(nfe)
+  } catch (error) {
+    const accessKey = signedXml.match(/Id="NFe(\d{44})"/)?.[1] || null
+    const rejected = error?.name === 'SefazRejectError' && /^\d{3}$/.test(String(error?.cStat || ''))
+    return {
+      success: false,
+      status: rejected ? 'rejected' : 'transmission_error',
+      sefazStatus: typeof error?.cStat === 'string' ? error.cStat : null,
+      message: error instanceof Error ? error.message : 'A resposta da SEFAZ não pôde ser confirmada.',
+      accessKey,
+      signedXml: signedXml || null,
+      numberMayHaveBeenConsumed: !rejected,
+    }
+  }
+  const authorization = result.autorizada && result.codigoStatus === '100'
+    ? validateSefazAuthorizationResult({
+      signedXml: result.xmlAssinado,
+      authorizedXml: result.xmlProtocolado,
+      accessKey: result.chaveAcesso,
+      protocol: result.protocolo,
+      sefazStatus: result.codigoStatus,
+      environment: 'homologacao',
+      issuerCnpj: cnpj,
+      series: nfe.identificacao.serie,
+      number: nfe.identificacao.numero,
+    })
+    : { valid: false, error: result.motivo || 'A SEFAZ não confirmou a autorização.' }
+  if (!authorization.valid) {
+    return {
+      success: false,
+      status: 'not_authorized',
+      sefazStatus: result.codigoStatus,
+      error: authorization.error,
+      accessKey: result.chaveAcesso,
+      signedXml: result.xmlAssinado,
+    }
+  }
+
+  const danfe = await provider.danfe(result.xmlProtocolado)
+  const authorizationAttestation = createNfeAuthorizationAttestation({
+    documentId,
+    accessKey: result.chaveAcesso,
+    protocol: result.protocolo,
+    sefazStatus: result.codigoStatus,
+    authorizedAt: result.dataAutorizacao?.toISOString() || null,
+    signedXml: result.xmlAssinado,
+    authorizedXml: result.xmlProtocolado,
+    danfe,
+    privateKeyPem: privateKeyFromPfx(certificadoBase64, certificadoSenha),
+  })
+  return {
+    success: true,
+    status: 'authorized',
+    environment: 'homologacao',
+    sefazStatus: result.codigoStatus,
+    message: result.motivo,
+    accessKey: result.chaveAcesso,
+    protocol: result.protocolo,
+    authorizedAt: result.dataAutorizacao?.toISOString() || null,
+    signedXml: result.xmlAssinado,
+    authorizedXml: result.xmlProtocolado,
+    danfeBase64: danfe.toString('base64'),
+    authorizationAttestation,
+  }
+}
+
+async function consultNfeHomologation({
+  certificadoBase64,
+  certificadoSenha,
+  accessKey,
+  signedXml,
+  documentId,
+}) {
+  if (!/^\d{44}$/.test(String(accessKey || '')) || !signedXml) {
+    throw new Error('Consulta NF-e exige chave de acesso e XML assinado armazenado.')
+  }
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(documentId || ''))) {
+    throw new Error('Documento NF-e reservado inválido para consulta.')
+  }
+  const certificate = validateCertificate(certificadoBase64, certificadoSenha)
+  if (!certificate.valid || !certificate.hasCnpj || !certificate.hasClientAuth) {
+    throw new Error('Certificado A1 inválido, sem CNPJ ou sem autenticação TLS de cliente.')
+  }
+  const certificateCnpj = String(certificate.cnpj || '').replace(/\D/g, '')
+  if (certificateCnpj !== accessKey.slice(6, 20)) {
+    throw new Error('O CNPJ do certificado não corresponde à chave de acesso da NF-e.')
+  }
+  const provider = NFeCore.create({
+    pfx: Buffer.from(certificadoBase64, 'base64'),
+    senha: certificadoSenha,
+    certificate: createForgeNfeCertificateProvider(certificadoBase64, certificadoSenha),
+    ambiente: 'homologacao',
+    uf: 'MA',
+    transport: createVerifiedSefazTransport(),
+  })
+  const result = await provider.consultarProtocolo(accessKey, signedXml)
+  if (!['100', '150'].includes(result.codigoStatus) || !result.xmlProtocolado || !result.protocolo) {
+    return {
+      success: false,
+      status: 'not_authorized',
+      sefazStatus: result.codigoStatus,
+      message: result.motivo,
+    }
+  }
+  const authorization = validateSefazAuthorizationResult({
+    signedXml,
+    authorizedXml: result.xmlProtocolado,
+    accessKey,
+    protocol: result.protocolo,
+    sefazStatus: result.codigoStatus,
+    environment: 'homologacao',
+    issuerCnpj: certificateCnpj,
+    series: Number(accessKey.slice(22, 25)),
+    number: Number(accessKey.slice(25, 34)),
+  })
+  if (!authorization.valid) {
+    throw new Error(authorization.error)
+  }
+  const danfe = await provider.danfe(result.xmlProtocolado)
+  const authorizationAttestation = createNfeAuthorizationAttestation({
+    documentId,
+    accessKey,
+    protocol: result.protocolo,
+    sefazStatus: result.codigoStatus,
+    authorizedAt: result.dataAutorizacao?.toISOString() || null,
+    signedXml,
+    authorizedXml: result.xmlProtocolado,
+    danfe,
+    privateKeyPem: privateKeyFromPfx(certificadoBase64, certificadoSenha),
+  })
+  return {
+    success: true,
+    status: 'authorized',
+    environment: 'homologacao',
+    sefazStatus: result.codigoStatus,
+    message: result.motivo,
+    accessKey,
+    protocol: result.protocolo,
+    authorizedAt: result.dataAutorizacao?.toISOString() || null,
+    signedXml,
+    authorizedXml: result.xmlProtocolado,
+    danfeBase64: danfe.toString('base64'),
+    authorizationAttestation,
+  }
+}
+
+async function testNfeHomologationConnection({ certificadoBase64, certificadoSenha }) {
+  const certificate = validateCertificate(certificadoBase64, certificadoSenha)
+  if (!certificate.valid || !certificate.hasCnpj || !/^\d{14}$/.test(
+    String(certificate.cnpj || '').replace(/\D/g, ''),
+  ) || !certificate.hasClientAuth) {
+    throw new Error('Certificado A1 inválido, sem CNPJ ou sem autenticação TLS de cliente.')
+  }
+  const provider = NFeCore.create({
+    pfx: Buffer.from(certificadoBase64, 'base64'),
+    senha: certificadoSenha,
+    certificate: createForgeNfeCertificateProvider(certificadoBase64, certificadoSenha),
+    ambiente: 'homologacao',
+    uf: 'MA',
+    transport: createVerifiedSefazTransport(),
+  })
+  const result = await provider.statusServico({ modelo: '55' })
+  return {
+    success: isNfeStatusServiceAvailable(result),
+    status: result.cStat,
+    message: result.xMotivo,
+    environment: 'homologacao',
+    endpoint: NFE_MA_HOMOLOGATION_STATUS_ENDPOINT,
+  }
+}
+
 module.exports = {
   validateCertificateMetadata,
   buildNfceXmlPlaceholder,
   validateNfeConnectionRequest,
   validateNfeDistributionRequest,
+  buildNfeHomologationPayload,
+  validateNfeHomologationRequest,
+  emitNfeHomologation,
+  consultNfeHomologation,
+  testNfeHomologationConnection,
+  classifyNfeConnectionError,
+  isNfeStatusServiceAvailable,
+  buildNfeConnectionDiagnostic,
+  NFE_MA_HOMOLOGATION_STATUS_ENDPOINT,
   createNfeDistributionProvider,
   validateCertificate,
+  createVerifiedSefazTransport,
+  createForgeNfeCertificateProvider,
+  validateSefazAuthorizationResult,
+  createNfeAuthorizationAttestation,
+  createNfeSignatureDiagnostic: nfeSignatureDiagnostic.createNfeSignatureDiagnostic,
+  signNfeXmlDiagnostic: nfeSignatureDiagnostic.signNfeXmlDiagnostic,
+  verifyNfeSignatureDiagnostic: nfeSignatureDiagnostic.verifyNfeSignatureDiagnostic,
   createFiscalProvider,
 }

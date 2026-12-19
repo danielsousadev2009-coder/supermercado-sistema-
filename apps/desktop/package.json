@@ -12,7 +12,10 @@
   },
   "dependencies": {
     "@adatechnology/fiscal-provider": "^0.11.0",
-    "node-forge": "^1.3.1"
+    "@brasil-fiscal/nfe": "^2.0.9",
+    "node-forge": "^1.3.1",
+    "pdfkit": "^0.18.0",
+    "xmllint-wasm": "^5.3.0"
   },
   "devDependencies": {
     "electron": "42.11.16",
@@ -21,6 +24,9 @@
   "build": {
     "appId": "com.supermarket.sistema",
     "productName": "SuperMarket",
+    "asarUnpack": [
+      "node_modules/xmllint-wasm/**/*"
+    ],
     "directories": {
       "output": "dist",
       "buildResources": "resources"

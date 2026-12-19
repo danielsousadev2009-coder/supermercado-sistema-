@@ -1,9 +1,46 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
 const {
   validateNfeConnectionRequest,
   validateNfeDistributionRequest,
+  buildNfeHomologationPayload,
+  validateNfeHomologationRequest,
+  classifyNfeConnectionError,
+  isNfeStatusServiceAvailable,
+  buildNfeConnectionDiagnostic,
+  NFE_MA_HOMOLOGATION_STATUS_ENDPOINT,
 } = require('../src/fiscal.cjs')
+
+test('keeps A1 secrets local and rejects removal/replacement leaks at bridge boundaries', () => {
+  const mainSource = fs.readFileSync(
+    path.resolve(__dirname, '../src/main.cjs'),
+    'utf8',
+  )
+  const webSource = fs.readFileSync(
+    path.resolve(__dirname, '../../web/src/App.tsx'),
+    'utf8',
+  )
+  const supabaseSource = fs.readFileSync(
+    path.resolve(__dirname, '../../../supabase/functions/nfe-authorized-result/index.ts'),
+    'utf8',
+  )
+
+  assert.match(mainSource, /safeStorage\.encryptString/)
+  assert.match(mainSource, /safeStorage\.decryptString/)
+  assert.match(mainSource, /nfe-a1\.enc/)
+  assert.match(mainSource, /url\.pathname === '\/fiscal\/nfe\/certificate\/clear'/)
+  assert.match(mainSource, /O certificado local não pôde ser descriptografado/)
+  assert.match(mainSource, /Object\.hasOwn\(body, 'certificateBase64'\)/)
+  assert.match(mainSource, /Object\.hasOwn\(body, 'password'\)/)
+  assert.match(mainSource, /await fs\.promises\.rm\(localNfeCertificatePath\(\), \{ force: true \}\)/)
+  assert.match(webSource, /\/fiscal\/nfe\/certificate\/clear/)
+  assert.match(webSource, /Remover certificado deste computador/)
+
+  assert.doesNotMatch(webSource, /certificateBase64|certificatePassword|p_certificate_password|fiscal-certificates/)
+  assert.doesNotMatch(supabaseSource, /privateKey|private_key|certificatePassword|certificadoSenha/)
+})
 
 const validRequest = {
   environment: 'homologacao',
@@ -24,45 +61,69 @@ const validRequest = {
 }
 
 test('allows NF-e connection setup without CSC', () => {
-  const result = validateNfeConnectionRequest(validRequest)
+  const result = validateNfeConnectionRequest({
+    environment: 'homologacao',
+    cnpj: validRequest.cnpj,
+    uf: 'MA',
+  })
 
   assert.equal(result.valid, true)
   assert.equal(result.cnpj, validRequest.cnpj)
-  assert.equal(result.serie, validRequest.serie)
+  assert.equal(result.environment, 'homologacao')
+  assert.equal(Object.hasOwn(result, 'serie'), false)
+  assert.equal(Object.hasOwn(result, 'numeroNf'), false)
 })
 
-test('rejects missing certificate credentials', () => {
-  const result = validateNfeConnectionRequest({
-    ...validRequest,
-    certificadoSenha: '',
+test('rejects invalid CNPJ, production environment, and non-MA routing in connection diagnostics', () => {
+  const invalidCnpj = validateNfeConnectionRequest({
+    environment: 'homologacao',
+    cnpj: '00000000000000',
+    uf: 'MA',
   })
-
-  assert.equal(result.valid, false)
-  assert.ok(result.missing.includes('certificadoSenha'))
-})
-
-test('rejects production connection tests and unsupported CRT values', () => {
   const production = validateNfeConnectionRequest({
-    ...validRequest,
     environment: 'producao',
+    cnpj: validRequest.cnpj,
+    uf: 'MA',
   })
-  const unsupportedCrt = validateNfeConnectionRequest({
-    ...validRequest,
-    crt: '4',
-  })
-
-  assert.equal(production.valid, false)
-  assert.equal(unsupportedCrt.valid, false)
-})
-
-test('rejects non-Maranhão emitters until their SEFAZ routing is verified', () => {
-  const result = validateNfeConnectionRequest({
-    ...validRequest,
+  const unsupportedUf = validateNfeConnectionRequest({
+    environment: 'homologacao',
+    cnpj: validRequest.cnpj,
     uf: 'PI',
   })
 
-  assert.equal(result.valid, false)
-  assert.match(result.error, /Maranh/)
+  assert.equal(invalidCnpj.valid, false)
+  assert.equal(production.valid, false)
+  assert.equal(unsupportedUf.valid, false)
+})
+
+test('resolves Maranhão homologation status endpoint and interprets cStat 107 only as service availability', () => {
+  assert.equal(
+    NFE_MA_HOMOLOGATION_STATUS_ENDPOINT,
+    'https://hom.sefazvirtual.fazenda.gov.br/NFeStatusServico4/NFeStatusServico4.asmx',
+  )
+  assert.equal(isNfeStatusServiceAvailable({ cStat: '107', emOperacao: true }), true)
+  assert.equal(isNfeStatusServiceAvailable({ cStat: '108', emOperacao: false }), false)
+  assert.equal(isNfeStatusServiceAvailable({ cStat: '107', emOperacao: false }), false)
+})
+
+test('classifies connection failures and marks the diagnostic as side-effect free', () => {
+  assert.equal(classifyNfeConnectionError({ code: 'ENOTFOUND' }), 'network')
+  assert.equal(classifyNfeConnectionError({ code: 'ERR_TLS_CERT_ALTNAME_INVALID' }), 'tls')
+  assert.equal(classifyNfeConnectionError(new Error('Invalid PFX password')), 'certificate')
+  const diagnostic = buildNfeConnectionDiagnostic({
+    certificateStatus: 'valid',
+    tlsStatus: 'connected',
+    serviceStatus: 'available',
+    sefazStatus: '107',
+  })
+  assert.equal(diagnostic.endpoint, NFE_MA_HOMOLOGATION_STATUS_ENDPOINT)
+  assert.equal(diagnostic.checks.find(check => check.name === 'Credenciamento NF-e 55').status, 'not_verified')
+  assert.deepEqual(diagnostic.sideEffects, {
+    nfeTransmitted: false,
+    numberReserved: false,
+    fiscalDataChanged: false,
+    authorizationChanged: false,
+  })
 })
 
 test('allows homologation DFe sync without CSC and normalizes its NSU cursor', () => {
@@ -95,4 +156,174 @@ test('rejects production, unsupported UF, and malformed DFe cursors', () => {
   assert.equal(production.valid, false)
   assert.equal(unsupportedUf.valid, false)
   assert.equal(malformedNsu.valid, false)
+})
+
+function homologationSale(profile) {
+  return {
+    sale: {
+      number: 'TEST-001',
+      subtotal: 100,
+      discount: 0,
+      total: 100,
+      items: [{
+        product_id: 'product-test',
+        name: 'Produto de teste',
+        quantity: 1,
+        unit_price: 100,
+        total: 100,
+        product: {
+          unit: 'UN',
+          barcode: null,
+          product_nfe_sales_profiles: profile,
+        },
+      }],
+      payments: [{ method: 'cash', amount: 100 }],
+    },
+    company: {
+      cnpj: validRequest.cnpj,
+      legalName: 'Emitente de Teste',
+      stateRegistration: '123456789',
+      street: 'Rua de Teste',
+      number: '100',
+      neighborhood: 'Centro',
+      city: 'Acailandia',
+      municipalityCode: '2100055',
+      uf: 'MA',
+      postalCode: '65930000',
+    },
+    configuration: {
+      environment: 'homologacao',
+      crt: '3',
+      series: 1,
+      number: 1,
+      naturezaOperacao: 'Venda de mercadoria',
+      consumidorFinal: '1',
+      presencaComprador: '1',
+    },
+    recipient: {
+      document: '52998224725',
+      name: 'Destinatario de Teste',
+      indicatorIe: '9',
+      street: 'Rua do Teste',
+      number: '200',
+      neighborhood: 'Centro',
+      municipalityCode: '2100055',
+      city: 'Acailandia',
+      uf: 'MA',
+      postalCode: '65930000',
+    },
+  }
+}
+
+test('builds a homologation sale from its independent sales-tax profile and calculates taxes', () => {
+  const input = homologationSale({
+    ncm: '22021000',
+    cfop: '5102',
+    origin: '0',
+    icms: { cst: '00', aliquota: 18 },
+    pis: { cst: '01', aliquota: 1.65 },
+    cofins: { cst: '01', aliquota: 7.6 },
+  })
+
+  const result = buildNfeHomologationPayload(input)
+
+  assert.equal(result.valid, true)
+  assert.equal(result.nfe.produtos[0].icms.baseCalculo, 100)
+  assert.equal(result.nfe.produtos[0].icms.valor, 18)
+  assert.equal(result.nfe.produtos[0].pis.valor, 1.65)
+  assert.equal(result.nfe.produtos[0].cofins.valor, 7.6)
+  assert.equal(validateNfeHomologationRequest({
+    environment: 'homologacao',
+    crt: 3,
+    nfe: result.nfe,
+  }).valid, true)
+})
+
+test('calculates PIS and COFINS per unit without requiring purchase-tax fallback', () => {
+  const input = homologationSale({
+    ncm: '22021000',
+    cfop: '5102',
+    origin: '0',
+    icms: { cst: '00', aliquota: 18 },
+    pis: { cst: '03', aliquotaPorUnidade: 0.1 },
+    cofins: { cst: '03', aliquotaPorUnidade: 0.2 },
+  })
+
+  const result = buildNfeHomologationPayload(input)
+
+  assert.equal(result.valid, true)
+  assert.equal(result.nfe.produtos[0].pis.quantidade, 1)
+  assert.equal(result.nfe.produtos[0].pis.valor, 0.1)
+  assert.equal(result.nfe.produtos[0].cofins.quantidade, 1)
+  assert.equal(result.nfe.produtos[0].cofins.valor, 0.2)
+})
+
+test('does not use legacy purchase fiscal data when the sales profile is absent', () => {
+  const input = homologationSale(null)
+  input.sale.items[0].product.product_fiscal = {
+    ncm: '22021000',
+    cfop: '5102',
+    tax_status: '00',
+    tax_rate: 18,
+  }
+
+  const result = buildNfeHomologationPayload(input)
+
+  assert.equal(result.valid, false)
+  assert.ok(result.missing.includes('Produto de teste: perfil fiscal da venda'))
+})
+
+test('reports exact missing sales-tax codes rather than inferring them', () => {
+  const input = homologationSale({
+    ncm: '22021000',
+    cfop: '5102',
+    origin: '0',
+    icms: {},
+    pis: {},
+    cofins: {},
+  })
+
+  const result = buildNfeHomologationPayload(input)
+
+  assert.equal(result.valid, false)
+  assert.ok(result.missing.some(field => field.includes('ICMS.cst conforme CRT 3')))
+  assert.ok(result.missing.some(field => field.includes('PIS.cst')))
+  assert.ok(result.missing.some(field => field.includes('COFINS.cst')))
+})
+
+test('rejects ICMS code from a different CRT instead of substituting it', () => {
+  const input = homologationSale({
+    ncm: '22021000',
+    cfop: '5102',
+    origin: '0',
+    icms: { csosn: '102' },
+    pis: { cst: '07' },
+    cofins: { cst: '07' },
+  })
+
+  const result = buildNfeHomologationPayload(input)
+
+  assert.equal(result.valid, false)
+  assert.ok(result.missing.includes('Produto de teste: ICMS.cst conforme CRT 3'))
+})
+
+test('calculates tax bases after allocating the sale discount', () => {
+  const input = homologationSale({
+    ncm: '22021000',
+    cfop: '5102',
+    origin: '0',
+    icms: { cst: '00', aliquota: 18 },
+    pis: { cst: '01', aliquota: 1.65 },
+    cofins: { cst: '01', aliquota: 7.6 },
+  })
+  input.sale.discount = 10
+  input.sale.total = 90
+  input.sale.payments[0].amount = 90
+
+  const result = buildNfeHomologationPayload(input)
+
+  assert.equal(result.valid, true)
+  assert.equal(result.nfe.produtos[0].valorDesconto, 10)
+  assert.equal(result.nfe.produtos[0].icms.baseCalculo, 90)
+  assert.equal(result.nfe.produtos[0].icms.valor, 16.2)
 })

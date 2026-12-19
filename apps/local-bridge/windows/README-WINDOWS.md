@@ -1,30 +1,17 @@
-# Local Bridge no Windows
+# Bridge local no Windows
 
-## Instalar para iniciar automaticamente
+## Bridge do aplicativo desktop
 
-1. Abra a pasta do projeto no computador da loja.
-2. Dê duplo clique em `Instalar-SuperMarket.cmd`.
-3. Na primeira vez, aceite a instalação do Node.js LTS caso o Windows solicite.
-4. O bridge será instalado, iniciado minimizado e executado automaticamente na próxima inicialização.
+Para NF-e, certificado A1 e integração fiscal, abra o **SuperMarket Desktop**. O bridge fiscal é iniciado pelo próprio aplicativo e a interface procura o serviço nas portas 8847, 8848 e 8849.
 
-Também pode ser executado pelo terminal:
+## Bridge legado de periféricos
 
-```powershell
-npm run bridge:install
-```
+O serviço separado deste diretório atende impressoras e periféricos; ele **não implementa NF-e**. Se já estiver instalado para iniciar com o Windows, pode ocupar a porta 8847. Nesse caso, o bridge do desktop usa outra porta automaticamente.
 
-## Remover da inicialização
+Este serviço legado não precisa ser instalado para usar NF-e. Para removê-lo da inicialização:
 
 ```powershell
 npm run bridge:uninstall
 ```
 
-## Testar
-
-Abra no navegador ou terminal:
-
-```text
-http://127.0.0.1:8847/health
-```
-
-O processo reinicia automaticamente após uma falha com intervalo de 5 segundos.
+Para diagnosticar o bridge fiscal, use **Integração Fiscal > Verificar comunicação** enquanto o SuperMarket Desktop estiver aberto no mesmo computador. O endpoint `/health` do serviço legado não confirma a disponibilidade fiscal.

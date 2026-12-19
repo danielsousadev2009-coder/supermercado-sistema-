@@ -6,3 +6,6 @@ port = 54321
 
 [db]
 port = 54322
+
+[functions.nfe-authorized-result]
+verify_jwt = true
