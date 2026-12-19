@@ -517,26 +517,52 @@ function PDV() {
   async function printReceipt() {
     if (!lastSaleId) return
     const saleNumber = lastSaleId.slice(0, 8).toUpperCase()
-    const separator = '------------------------------------------'
+    const lineWidth = 32
+    const separator = '-'.repeat(lineWidth)
+    const wrapLine = (value: string) => {
+      const words = value.trim().split(/\s+/)
+      const lines: string[] = []
+      let line = ''
+      for (const word of words) {
+        if (line && line.length + word.length + 1 > lineWidth) {
+          lines.push(line)
+          line = ''
+        }
+        line = line ? `${line} ${word}` : word
+        while (line.length > lineWidth) {
+          lines.push(line.slice(0, lineWidth))
+          line = line.slice(lineWidth)
+        }
+      }
+      if (line || lines.length === 0) lines.push(line)
+      return lines
+    }
+    const amountLine = (label: string, value: string) => {
+      const prefix = `${label}:`
+      if (prefix.length + value.length >= lineWidth) return wrapLine(`${prefix} ${value}`)
+      return [`${prefix}${' '.repeat(lineWidth - prefix.length - value.length)}${value}`]
+    }
     const receiptText = [
-      storeName.toUpperCase(),
-      'COMPROVANTE DE VENDA',
+      ...wrapLine(storeName.toUpperCase()),
+      ...wrapLine('COMPROVANTE DE VENDA').map(line =>
+        line.padStart(Math.floor((lineWidth + line.length) / 2)).padEnd(lineWidth)
+      ),
       `Venda: ${saleNumber}`,
       new Date().toLocaleString('pt-BR'),
       separator,
-      'ITEM CÓDIGO DESCRIÇÃO',
-      'QTD UN.                         VL. ITEM',
       ...lastSaleItems.flatMap((item, index) => [
-        `${index + 1} ${item.barcode || '-'} ${item.name}`,
-        `${item.quantity} ${item.unit} x ${item.unitPrice.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })} = ${item.total}`,
+        ...wrapLine(`${index + 1}. ${item.name}`),
+        ...(item.barcode ? wrapLine(`Cód.: ${item.barcode}`) : []),
+        ...wrapLine(`${item.quantity.toLocaleString('pt-BR')} ${item.unit} x ${item.unitPrice.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}`),
+        ...wrapLine(`Valor: ${item.total}`),
       ]),
       separator,
-      `SUBTOTAL: ${lastSaleSubtotal}`,
-      ...(lastSaleDiscount > 0 ? [`DESCONTO: ${lastSaleDiscount.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}`] : []),
-      `TOTAL: ${lastSaleTotal}`,
-      lastSalePayment,
-      `OPERADOR: ${operatorName}`,
-      `NFC-e: ${lastSaleFiscalStatus}`,
+      ...amountLine('SUBTOTAL', lastSaleSubtotal),
+      ...(lastSaleDiscount > 0 ? amountLine('DESCONTO', lastSaleDiscount.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })) : []),
+      ...amountLine('TOTAL', lastSaleTotal),
+      ...wrapLine(`PAGAMENTO: ${lastSalePayment}`),
+      ...wrapLine(`OPERADOR: ${operatorName}`),
+      ...wrapLine(`NFC-e: ${lastSaleFiscalStatus}`),
       '',
       '',
     ].join('\r\n')
@@ -559,8 +585,11 @@ function PDV() {
       // Fallback opens the browser print dialog.
     }
     const win = window.open('', '_blank', 'width=420,height=600')
-    if (!win) return
-    win.document.write('<html><head><title>Comprovante de venda</title><style>@page{size:58mm auto;margin:2mm}body{font-family:monospace;margin:0}pre{white-space:pre-wrap;font-size:10px}</style></head><body></body></html>')
+    if (!win) {
+      setMessage('Impressão bloqueada pelo navegador. Permita a janela de impressão e tente novamente.')
+      return
+    }
+    win.document.write('<html><head><title>Comprovante de venda</title><style>@page{size:58mm auto;margin:0}html,body{width:58mm;margin:0;padding:0}body{font-family:monospace}pre{box-sizing:border-box;width:58mm;padding:2mm;margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:10px;line-height:1.25}</style></head><body></body></html>')
     const receipt = win.document.createElement('pre')
     receipt.textContent = receiptText
     win.document.body.appendChild(receipt)
