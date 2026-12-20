@@ -5,6 +5,26 @@
     "apps/*",
     "packages/*"
   ],
+  "overrides": {
+    "@electron/asar": "4.3.4",
+    "@electron/universal": "3.0.6",
+    "fast-xml-parser": "5.12.1",
+    "minimatch": "11.0.18",
+    "rimraf": "file:packages/rimraf-compat",
+    "tar": "8.0.2",
+    "app-builder-lib@26.18.0": {
+      "semver": "7.8.6",
+      "@electron/get": {
+        "semver": "6.3.2"
+      },
+      "tiny-async-pool": {
+        "semver": "5.7.3"
+      }
+    }
+  },
+  "devDependencies": {
+    "rimraf-compat": "file:packages/rimraf-compat"
+  },
   "scripts": {
     "dev": "npm run dev --workspace=apps/web",
     "build": "npm run build --workspace=apps/web",

@@ -3,6 +3,7 @@ const assert = require('node:assert/strict')
 const forge = require('node-forge')
 const {
   signNfeXmlDiagnostic,
+  testLocalCertificateSignature,
   verifyNfeSignatureDiagnostic,
 } = require('../src/nfe-signature-diagnostic.cjs')
 const { buildNfeHomologationPayload } = require('../src/fiscal.cjs')
@@ -11,7 +12,7 @@ const issuerCnpj = '11222333000181'
 const series = 1
 const number = 17
 
-function homologationNfe() {
+function homologationNfe(ibsCbs) {
   const result = buildNfeHomologationPayload({
     sale: {
       number: 'LOCAL-DIAGNOSTIC',
@@ -33,6 +34,7 @@ function homologationNfe() {
             icms: { cst: '00', aliquota: 18 },
             pis: { cst: '01', aliquota: 1.65 },
             cofins: { cst: '01', aliquota: 7.6 },
+            ...(ibsCbs ? { ibs_cbs: ibsCbs } : {}),
           },
         },
       }],
@@ -105,6 +107,25 @@ function testSignerMaterial() {
   }
 }
 
+function testPfx() {
+  const keys = forge.pki.rsa.generateKeyPair({ bits: 2048 })
+  const certificate = forge.pki.createCertificate()
+  certificate.publicKey = keys.publicKey
+  certificate.serialNumber = '02'
+  certificate.validity.notBefore = new Date(Date.now() - 60_000)
+  certificate.validity.notAfter = new Date(Date.now() + 60 * 60 * 1000)
+  certificate.setSubject([{ name: 'commonName', value: 'Local signing test' }])
+  certificate.setIssuer(certificate.subject.attributes)
+  certificate.sign(keys.privateKey, forge.md.sha256.create())
+  const p12 = forge.pkcs12.toPkcs12Asn1(
+    keys.privateKey,
+    certificate,
+    'test-only-password',
+    { algorithm: '3des', count: 1 },
+  )
+  return forge.util.encode64(forge.asn1.toDer(p12).getBytes())
+}
+
 async function signedDiagnostic() {
   return signNfeXmlDiagnostic({
     nfe: homologationNfe(),
@@ -113,6 +134,29 @@ async function signedDiagnostic() {
     signerMaterial: testSignerMaterial(),
   })
 }
+
+test('signs and verifies a local challenge without returning key or signature material', () => {
+  const result = testLocalCertificateSignature({
+    certificateBase64: testPfx(),
+    certificatePassword: 'test-only-password',
+  })
+
+  assert.equal(result.success, true, result.error)
+  assert.equal(result.algorithm, 'RSA-SHA256')
+  assert.match(result.challengeSha256, /^[a-f0-9]{64}$/)
+  assert.equal(Object.hasOwn(result, 'privateKey'), false)
+  assert.equal(Object.hasOwn(result, 'signature'), false)
+})
+
+test('reports local signing as blocked when the A1 password is wrong', () => {
+  const result = testLocalCertificateSignature({
+    certificateBase64: testPfx(),
+    certificatePassword: 'wrong-password',
+  })
+
+  assert.equal(result.success, false)
+  assert.match(result.error, /chave privada/)
+})
 
 test('generates, validates, signs, and verifies a local NF-e diagnostic without side effects', async () => {
   const result = await signedDiagnostic()
@@ -125,6 +169,29 @@ test('generates, validates, signs, and verifies a local NF-e diagnostic without 
   assert.match(result.accessKey, /^\d{44}$/)
   assert.ok(result.steps.some(step => step.stage === 'Validação XSD NF-e 4.00' && step.status === 'passed'))
   assert.ok(result.steps.some(step => step.stage === 'Verificação criptográfica da assinatura' && step.status === 'passed'))
+})
+
+test('validates the PL_010i v1.02 competence field for IBS/CBS credit transfer', async () => {
+  const result = await signNfeXmlDiagnostic({
+    nfe: homologationNfe({
+      cst: '000',
+      cClassTrib: '000001',
+      transferenciaCredito: {
+        competencia: '2026-12',
+        valorIbs: 0.01,
+        valorCbs: 0.01,
+      },
+    }),
+    expectedCnpj: issuerCnpj,
+    environment: 'homologacao',
+    signerMaterial: testSignerMaterial(),
+  })
+
+  assert.equal(result.success, true, result.error)
+  assert.match(result.signedXml, /<competApur>2026-12<\/competApur>/)
+  assert.ok(result.steps.some(step =>
+    step.stage === 'Validação XSD NF-e 4.00' && step.status === 'passed',
+  ))
 })
 
 test('rejects XML that is not a valid NF-e 4.00 document', async () => {

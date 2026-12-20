@@ -1,5 +1,5 @@
--- Transactional smoke test for migration 202612180013_store_credit_receivables.
--- Run only after applying migrations 010 and 013. All test rows are rolled back.
+-- Transactional smoke test for store credit and sale idempotency.
+-- Run only after applying all prerequisite migrations. All test rows are rolled back.
 begin;
 
 do $$
@@ -8,6 +8,8 @@ declare
   v_store_id uuid;
   v_product_id uuid;
   v_sale_id uuid;
+  v_idempotency_key uuid := gen_random_uuid();
+  v_customer_name text;
   v_customer_id uuid;
   v_receivable_id uuid;
   v_receivable_count integer;
@@ -20,12 +22,25 @@ begin
   into v_manager_id, v_store_id
   from public.store_members m
   where m.role in ('owner', 'manager')
+    and m.store_id = (
+      select current_membership.store_id
+      from public.store_members current_membership
+      where current_membership.user_id = m.user_id
+      order by current_membership.created_at
+      limit 1
+    )
   order by m.created_at
   limit 1;
   if v_manager_id is null then
     raise exception 'Test requires an existing owner or manager';
   end if;
   perform set_config('request.jwt.claim.sub', v_manager_id::text, true);
+  perform set_config(
+    'request.jwt.claims',
+    jsonb_build_object('sub', v_manager_id, 'role', 'authenticated')::text,
+    true
+  );
+  perform public.open_cash_register(10);
 
   insert into public.products (
     store_id, name, unit, cost_price, sale_price, minimum_stock, status
@@ -34,9 +49,11 @@ begin
     'UN', 5, 15, 0, 'active'
   )
   returning id into v_product_id;
+  v_customer_name := 'Cliente de teste fiado ' || v_product_id::text;
   perform public.adjust_product_stock(v_product_id, 5, 'Estoque inicial do teste fiado');
 
   v_sale_id := public.finalize_credit_sale(
+    v_idempotency_key,
     jsonb_build_array(jsonb_build_object(
       'product_id', v_product_id,
       'quantity', 2
@@ -44,18 +61,39 @@ begin
     0,
     30,
     null,
-    'Cliente de teste fiado',
+    v_customer_name,
     '9999999999',
     jsonb_build_array(
       jsonb_build_object('due_date', (current_date + 15)::text, 'amount', 10),
       jsonb_build_object('due_date', (current_date + 30)::text, 'amount', 20)
     )
   );
+  if public.finalize_credit_sale(
+    v_idempotency_key,
+    jsonb_build_array(jsonb_build_object(
+      'product_id', v_product_id,
+      'quantity', 2
+    )),
+    0,
+    30,
+    null,
+    v_customer_name,
+    '9999999999',
+    jsonb_build_array(
+      jsonb_build_object('due_date', (current_date + 15)::text, 'amount', 10),
+      jsonb_build_object('due_date', (current_date + 30)::text, 'amount', 20)
+    )
+  ) <> v_sale_id then
+    raise exception 'Retrying the same credit request returned a different sale id';
+  end if;
+  if (select count(*) from public.customers where store_id = v_store_id and name = v_customer_name) <> 1 then
+    raise exception 'Retrying the same credit request created a duplicate customer';
+  end if;
 
   select customer_id into v_customer_id
   from public.sales where id = v_sale_id and store_id = v_store_id;
   if v_customer_id is null
-     or (select name from public.customers where id = v_customer_id) <> 'Cliente de teste fiado'
+     or (select name from public.customers where id = v_customer_id) <> v_customer_name
      or (select phone from public.customers where id = v_customer_id) <> '9999999999' then
     raise exception 'Minimal customer record was not linked to the credit sale';
   end if;
@@ -86,6 +124,7 @@ begin
 
   begin
     perform public.finalize_sale(
+      gen_random_uuid(),
       jsonb_build_array(jsonb_build_object('product_id', v_product_id, 'quantity', 1)),
       jsonb_build_array(jsonb_build_object('method', 'store_credit', 'amount', 15)),
       0

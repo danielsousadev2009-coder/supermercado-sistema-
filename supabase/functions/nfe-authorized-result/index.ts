@@ -109,7 +109,7 @@ function validatePayload(
   expected: { cnpj: string; series: number; number: number },
 ) {
   if (payload.version !== 1 || payload.environment !== 'homologacao' ||
-      !validAccessKey(payload.accessKey) || !/^\d+$/.test(payload.protocol) ||
+      !validAccessKey(payload.accessKey) || !/^\d{15}$/.test(payload.protocol) ||
       !['100', '150'].includes(payload.sefazStatus) ||
       !/^[0-9a-f]{64}$/.test(payload.danfeSha256)) {
     throw new Error('A atestação não contém um resultado de autorização válido.')

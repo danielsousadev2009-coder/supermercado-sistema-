@@ -19,7 +19,8 @@
   },
   "devDependencies": {
     "electron": "42.11.16",
-    "electron-builder": "^26.0.12"
+    "electron-builder": "^26.18.0",
+    "tar": "^8.0.2"
   },
   "build": {
     "appId": "com.supermarket.sistema",

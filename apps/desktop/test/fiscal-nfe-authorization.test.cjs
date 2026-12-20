@@ -7,7 +7,10 @@ const { verify: verifySignature, webcrypto } = require('node:crypto')
 const { DefaultXmlSigner, verificarAssinatura } = require('@brasil-fiscal/nfe')
 const {
   createNfeAuthorizationAttestation,
+  buildNfePostTransmissionFailure,
+  resolveNfeReceiptResult,
   createVerifiedSefazTransport,
+  validateNfeAuthorizationResult,
   validateSefazAuthorizationResult,
   createForgeNfeCertificateProvider,
 } = require('../src/fiscal.cjs')
@@ -25,6 +28,18 @@ const emissionGateMigration = fs.readFileSync(
 )
 const salesProfileReviewMigration = fs.readFileSync(
   path.resolve(__dirname, '../../../supabase/migrations/202612190027_nfe_sales_profile_review.sql'),
+  'utf8',
+)
+const nfeReservationGuardMigration = fs.readFileSync(
+  path.resolve(__dirname, '../../../supabase/migrations/202612200004_nfe_reservation_guard.sql'),
+  'utf8',
+)
+const nfeProtocolFormatMigration = fs.readFileSync(
+  path.resolve(__dirname, '../../../supabase/migrations/202612200005_nfe_protocol_format_guard.sql'),
+  'utf8',
+)
+const nfeAuthorizationFunction = fs.readFileSync(
+  path.resolve(__dirname, '../../../supabase/functions/nfe-authorized-result/index.ts'),
   'utf8',
 )
 
@@ -78,6 +93,21 @@ function createSignedNfe() {
   }
 }
 
+function validReceiptResult(fixture, status) {
+  return {
+    cStat: '104',
+    xMotivo: 'Lote processado',
+    protocolos: [{
+      chaveAcesso: fixture.key,
+      cStat: status,
+      xMotivo: 'Autorizado o uso da NF-e',
+      protocolo: '123456789012345',
+      dataRecebimento: '2026-12-19T10:00:00-03:00',
+    }],
+    xmlProtocolado: { [fixture.key]: fixture.authorizedXml(status) },
+  }
+}
+
 test('accepts a matching signed NF-e and homologation authorization protocol', () => {
   const fixture = createSignedNfe()
   const result = validateSefazAuthorizationResult({
@@ -92,6 +122,82 @@ test('accepts a matching signed NF-e and homologation authorization protocol', (
   })
 
   assert.deepEqual(result, { valid: true })
+})
+
+test('accepts cStat 150 through the final authorization validator', () => {
+  const fixture = createSignedNfe()
+  const result = validateNfeAuthorizationResult({
+    autorizada: false,
+    codigoStatus: '150',
+    xmlAssinado: fixture.signedXml,
+    xmlProtocolado: fixture.authorizedXml('150'),
+    chaveAcesso: fixture.key,
+    protocolo: '123456789012345',
+  }, { issuerCnpj, series, number })
+
+  assert.deepEqual(result, { valid: true })
+})
+
+test('requires a valid protocol for both authorization statuses', () => {
+  const fixture = createSignedNfe()
+  for (const status of ['100', '150']) {
+    const result = validateNfeAuthorizationResult({
+      codigoStatus: status,
+      xmlAssinado: fixture.signedXml,
+      xmlProtocolado: fixture.authorizedXml(status),
+      chaveAcesso: fixture.key,
+      protocolo: null,
+    }, { issuerCnpj, series, number })
+
+    assert.equal(result.valid, false, `cStat ${status} without a protocol must not authorize`)
+    assert.match(result.error, /protocolo ou status/)
+  }
+})
+
+test('rejects a protocol whose access key diverges from the transmitted NF-e', () => {
+  const fixture = createSignedNfe()
+  const mismatchedXml = fixture.authorizedXml('150').replace(
+    `<chNFe>${fixture.key}</chNFe>`,
+    `<chNFe>${fixture.key.slice(0, 43)}0</chNFe>`,
+  )
+  const result = validateNfeAuthorizationResult({
+    codigoStatus: '150',
+    xmlAssinado: fixture.signedXml,
+    xmlProtocolado: mismatchedXml,
+    chaveAcesso: fixture.key,
+    protocolo: '123456789012345',
+  }, { issuerCnpj, series, number })
+
+  assert.equal(result.valid, false)
+  assert.match(result.error, /protocolo da SEFAZ não corresponde/)
+})
+
+test('rejects malformed authorization protocol numbers', () => {
+  const fixture = createSignedNfe()
+  const result = validateNfeAuthorizationResult({
+    codigoStatus: '100',
+    xmlAssinado: fixture.signedXml,
+    xmlProtocolado: fixture.authorizedXml('100'),
+    chaveAcesso: fixture.key,
+    protocolo: '12345',
+  }, { issuerCnpj, series, number })
+
+  assert.equal(result.valid, false)
+  assert.match(result.error, /protocolo ou status/)
+})
+
+test('rejects disagreement between the authorization status and protocol XML', () => {
+  const fixture = createSignedNfe()
+  const result = validateNfeAuthorizationResult({
+    codigoStatus: '150',
+    xmlAssinado: fixture.signedXml,
+    xmlProtocolado: fixture.authorizedXml('100'),
+    chaveAcesso: fixture.key,
+    protocolo: '123456789012345',
+  }, { issuerCnpj, series, number })
+
+  assert.equal(result.valid, false)
+  assert.match(result.error, /status ou ao conteúdo assinado/)
 })
 
 test('requires TLS certificate validation for SEFAZ transport', () => {
@@ -145,6 +251,151 @@ test('rejects SEFAZ rejection statuses as authorization', () => {
 
   assert.equal(result.valid, false)
   assert.match(result.error, /status de autorização válido/)
+})
+
+test('keeps a transmission timeout uncertain and requires consultation before retry', () => {
+  const fixture = createSignedNfe()
+  const result = buildNfePostTransmissionFailure(
+    new Error('ETIMEDOUT após envio'),
+    { codigoStatus: '150', xmlAssinado: fixture.signedXml, recibo: '123456789012345' },
+    fixture.signedXml,
+  )
+
+  assert.equal(result.success, false)
+  assert.equal(result.status, 'transmission_error')
+  assert.equal(result.accessKey, fixture.key)
+  assert.equal(result.signedXml, fixture.signedXml)
+  assert.equal(result.receipt, '123456789012345')
+  assert.equal(result.numberMayHaveBeenConsumed, true)
+  assert.match(result.error, /Consulte esta NF-e antes de tentar novamente/)
+})
+
+test('does not treat an unprocessed NF-e receipt as authorized', () => {
+  const fixture = createSignedNfe()
+  const transmission = { chaveAcesso: fixture.key, recibo: '123456789012345' }
+  const result = resolveNfeReceiptResult(transmission, {
+    cStat: '105',
+    xMotivo: 'Lote em processamento',
+    protocolos: [],
+    xmlProtocolado: {},
+  })
+
+  assert.equal(result.kind, 'pending')
+  assert.equal(result.sefazStatus, '105')
+  assert.equal(result.receipt, transmission.recibo)
+})
+
+test('accepts a receipt authorization only with matching protocol and protocolled XML', () => {
+  const fixture = createSignedNfe()
+  const transmission = {
+    chaveAcesso: fixture.key,
+    xmlAssinado: fixture.signedXml,
+    recibo: '123456789012345',
+  }
+  const result = resolveNfeReceiptResult(
+    transmission,
+    validReceiptResult(fixture, '100'),
+    { issuerCnpj, series, number },
+  )
+
+  assert.equal(result.kind, 'authorized')
+  assert.equal(result.sefazStatus, '100')
+  assert.equal(result.protocol, '123456789012345')
+  assert.equal(result.xmlProtocolado, fixture.authorizedXml('100'))
+})
+
+test('resolves cStat 150 as authorized only with a matching protocol and XML', () => {
+  const fixture = createSignedNfe()
+  const result = resolveNfeReceiptResult(
+    {
+      chaveAcesso: fixture.key,
+      xmlAssinado: fixture.signedXml,
+      recibo: '123456789012345',
+    },
+    validReceiptResult(fixture, '150'),
+    { issuerCnpj, series, number },
+  )
+
+  assert.equal(result.kind, 'authorized')
+  assert.equal(result.sefazStatus, '150')
+  assert.equal(result.protocol, '123456789012345')
+})
+
+test('keeps incomplete 100 and 150 receipt responses pending', () => {
+  const fixture = createSignedNfe()
+  for (const status of ['100', '150']) {
+    const response = validReceiptResult(fixture, status)
+    response.protocolos[0].protocolo = null
+    const result = resolveNfeReceiptResult(
+      {
+        chaveAcesso: fixture.key,
+        xmlAssinado: fixture.signedXml,
+        recibo: '123456789012345',
+      },
+      response,
+      { issuerCnpj, series, number },
+    )
+
+    assert.equal(result.kind, 'pending', `cStat ${status} without protocol must remain pending`)
+  }
+})
+
+test('does not resolve a receipt whose protocol key differs from the transmitted key', () => {
+  const fixture = createSignedNfe()
+  const response = validReceiptResult(fixture, '150')
+  response.protocolos[0].chaveAcesso = `${fixture.key.slice(0, 43)}0`
+  const result = resolveNfeReceiptResult(
+    {
+      chaveAcesso: fixture.key,
+      xmlAssinado: fixture.signedXml,
+      recibo: '123456789012345',
+    },
+    response,
+    { issuerCnpj, series, number },
+  )
+
+  assert.equal(result.kind, 'pending')
+})
+
+test('recovers a pending transmission after restart when the later receipt confirms cStat 150', () => {
+  const fixture = createSignedNfe()
+  const persistedTransmission = JSON.parse(JSON.stringify({
+    chaveAcesso: fixture.key,
+    xmlAssinado: fixture.signedXml,
+    recibo: '123456789012345',
+  }))
+  const recovered = resolveNfeReceiptResult(
+    persistedTransmission,
+    validReceiptResult(fixture, '150'),
+    { issuerCnpj, series, number },
+  )
+
+  assert.equal(recovered.kind, 'authorized')
+  assert.equal(recovered.sefazStatus, '150')
+  assert.equal(recovered.accessKey, fixture.key)
+})
+
+test('treats a definitive receipt rejection as rejected, not pending or authorized', () => {
+  const fixture = createSignedNfe()
+  const accessKey = fixture.key
+  const result = resolveNfeReceiptResult(
+    { chaveAcesso: accessKey, recibo: '123456789012345' },
+    {
+      cStat: '104',
+      xMotivo: 'Lote processado',
+      protocolos: [{
+        chaveAcesso: accessKey,
+        cStat: '302',
+        xMotivo: 'Uso denegado',
+        protocolo: '123456789012345',
+        xml: '<protNFe/>',
+      }],
+      xmlProtocolado: {},
+    },
+  )
+
+  assert.equal(result.kind, 'rejected')
+  assert.equal(result.sefazStatus, '302')
 })
 
 test('rejects malformed or mismatched authorization fields', () => {
@@ -332,4 +583,17 @@ test('database migration records CEST applicability and authenticated tax-profil
   assert.match(salesProfileReviewMigration, /add column if not exists tax_confirmed_by uuid references auth\.users\(id\)/)
   assert.match(salesProfileReviewMigration, /new\.tax_confirmed_by <> auth\.uid\(\)/)
   assert.match(salesProfileReviewMigration, /new\.tax_confirmed_at := now\(\)/)
+})
+
+test('database reservation blocks a second NFe transmission for authorized or unresolved sales', () => {
+  assert.match(nfeReservationGuardMigration, /d\.status = 'authorized'/)
+  assert.match(nfeReservationGuardMigration, /d\.status = 'transmitting'/)
+  assert.match(nfeReservationGuardMigration, /consulte os documentos fiscais em vez de retransmitir/)
+  assert.match(nfeReservationGuardMigration, /consulte a situacao da NF-e antes de tentar novamente/)
+})
+
+test('authorization server and database require an exact 15-digit protocol', () => {
+  assert.match(nfeAuthorizationFunction, /!\/\^\\d\{15\}\$\/\.test\(payload\.protocol\)/)
+  assert.match(nfeProtocolFormatMigration, /protocol is not null and protocol ~ '\^\[0-9\]\{15\}\$'/)
+  assert.match(nfeProtocolFormatMigration, /not valid/)
 })

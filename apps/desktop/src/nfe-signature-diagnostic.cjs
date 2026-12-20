@@ -2,13 +2,12 @@
 
 const fs = require('node:fs')
 const path = require('node:path')
-const { createHash } = require('node:crypto')
+const { createHash, createSign, createVerify } = require('node:crypto')
 const forge = require('node-forge')
 const { validateCertificate, isCnpjValid } = require('@adatechnology/fiscal-provider')
 const {
   DefaultXmlBuilder,
   DefaultXmlSigner,
-  XsdSchemaValidator,
   verificarAssinatura,
 } = require('@brasil-fiscal/nfe')
 const { validateXML } = require('xmllint-wasm')
@@ -31,7 +30,13 @@ function sha256(value) {
 function loadNfeSchemaBundle() {
   if (schemaBundle) return schemaBundle
 
-  const schemaPath = new XsdSchemaValidator().schemaPathFor('nfe')
+  const schemaPath = path.join(
+    __dirname,
+    'nfe-schemas',
+    'PL_010i_v1.02',
+    'NFe',
+    'nfe_v4.00.xsd',
+  )
   const schemaDirectory = path.dirname(schemaPath)
   const mainFileName = path.basename(schemaPath)
   const files = new Map()
@@ -82,6 +87,14 @@ async function validateNfeXmlSchema(xml) {
     valid: result.valid,
     errors: result.errors.slice(0, 8).map(error => error.message.slice(0, 500)),
   }
+}
+
+function getNfeSchemaFileNames() {
+  const bundle = loadNfeSchemaBundle()
+  return [
+    bundle.schema[0].fileName,
+    ...bundle.preload.map(file => file.fileName),
+  ]
 }
 
 function failVerification(steps, stage, message) {
@@ -280,6 +293,44 @@ function extractSignerMaterial(certificateBase64, password) {
   }
 }
 
+function testLocalCertificateSignature({ certificateBase64, certificatePassword } = {}) {
+  if (typeof certificateBase64 !== 'string' || !certificateBase64 ||
+      typeof certificatePassword !== 'string' || !certificatePassword) {
+    return {
+      success: false,
+      error: 'Certificado A1 local ou senha ausente.',
+    }
+  }
+
+  try {
+    const signerMaterial = extractSignerMaterial(certificateBase64, certificatePassword)
+    const challenge = Buffer.from('Zenira local A1 signing self-test v1', 'utf8')
+    const signer = createSign('RSA-SHA256')
+    signer.update(challenge)
+    signer.end()
+    const signature = signer.sign(signerMaterial.privateKey)
+    const verifier = createVerify('RSA-SHA256')
+    verifier.update(challenge)
+    verifier.end()
+    if (!verifier.verify(signerMaterial.certPem, signature)) {
+      return {
+        success: false,
+        error: 'A assinatura local não corresponde à chave pública do certificado.',
+      }
+    }
+    return {
+      success: true,
+      algorithm: 'RSA-SHA256',
+      challengeSha256: sha256(challenge),
+    }
+  } catch {
+    return {
+      success: false,
+      error: 'Não foi possível acessar a chave privada do A1 para assinar localmente.',
+    }
+  }
+}
+
 async function signNfeXmlDiagnostic({
   nfe,
   expectedCnpj,
@@ -457,6 +508,8 @@ async function createNfeSignatureDiagnostic({
 
 module.exports = {
   createNfeSignatureDiagnostic,
+  getNfeSchemaFileNames,
   signNfeXmlDiagnostic,
+  testLocalCertificateSignature,
   verifyNfeSignatureDiagnostic,
 }

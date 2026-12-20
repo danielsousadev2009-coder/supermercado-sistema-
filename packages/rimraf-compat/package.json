@@ -1,0 +1,9 @@
+{
+  "name": "rimraf-compat",
+  "version": "6.1.5-compat.0",
+  "private": true,
+  "main": "index.cjs",
+  "dependencies": {
+    "rimraf-core": "npm:rimraf@6.1.5"
+  }
+}

@@ -14,10 +14,16 @@ const path = require('node:path')
 const { spawn } = require('node:child_process')
 const fs = require('node:fs')
 const http = require('node:http')
+const https = require('node:https')
 const os = require('node:os')
 const { promisify } = require('node:util')
 const { execFile } = require('node:child_process')
 const fiscal = require('./fiscal.cjs')
+const {
+  readDiagnosticHistory,
+  saveDiagnosticReport,
+  sanitizeReport,
+} = require('./diagnostic-history.cjs')
 
 let mainWindow = null
 let tray = null
@@ -399,6 +405,417 @@ async function storeNfeSignatureDiagnostic(result) {
   }
 }
 
+function diagnosticCheck(id, group, label, status, message, value) {
+  return { id, group, label, status, message, ...(value ? { value } : {}) }
+}
+
+function testPublicSefazTls(endpoint) {
+  return new Promise(resolve => {
+    let completed = false
+    const finish = result => {
+      if (completed) return
+      completed = true
+      resolve(result)
+    }
+    const request = https.request(endpoint, {
+      method: 'HEAD',
+      rejectUnauthorized: true,
+      timeout: 8000,
+    }, response => {
+      const authorized = response.socket.authorized === true
+      const statusCode = Number(response.statusCode || 0)
+      response.resume()
+      finish({ authorized, statusCode })
+    })
+    request.on('timeout', () => request.destroy(new Error('TLS timeout')))
+    request.on('error', error => finish({
+      authorized: false,
+      errorCode: typeof error.code === 'string' ? error.code : 'TLS_ERROR',
+    }))
+    request.end()
+  })
+}
+
+async function runDesktopDiagnosticChecks(expectedCnpj) {
+  const checks = []
+  const isWindows = process.platform === 'win32'
+  const electronVersion = process.versions.electron || ''
+  let certificateMatchesIssuer = false
+
+  checks.push(diagnosticCheck(
+    'windows_os',
+    'technical',
+    'Windows da empresa',
+    isWindows ? 'passed' : 'blocked',
+    isWindows
+      ? 'O diagnóstico está sendo executado no Windows.'
+      : 'Execute esta verificação no computador Windows da empresa.',
+    isWindows ? os.version() : process.platform,
+  ))
+  checks.push(diagnosticCheck(
+    'electron_runtime',
+    'technical',
+    'Electron e Node.js',
+    electronVersion ? 'passed' : 'failed',
+    electronVersion
+      ? 'Runtime desktop carregado.'
+      : 'O aplicativo não identificou a versão do Electron.',
+    electronVersion ? `Electron ${electronVersion}; Node ${process.versions.node}` : undefined,
+  ))
+
+  const requiredModules = [
+    '@adatechnology/fiscal-provider',
+    '@brasil-fiscal/nfe',
+    'node-forge',
+    'xmllint-wasm',
+    'pdfkit',
+  ]
+  const missingModules = requiredModules.filter(moduleName => {
+    try {
+      require.resolve(moduleName)
+      return false
+    } catch {
+      return true
+    }
+  })
+  checks.push(diagnosticCheck(
+    'fiscal_dependencies',
+    'technical',
+    'Dependências fiscais',
+    missingModules.length ? 'failed' : 'passed',
+    missingModules.length
+      ? 'Uma ou mais dependências fiscais não estão instaladas.'
+      : 'Dependências de assinatura, XML e DANFE encontradas.',
+    missingModules.length ? `Ausentes: ${missingModules.join(', ')}` : `${requiredModules.length} módulos`,
+  ))
+
+  let secureStorageAvailable = false
+  try {
+    secureStorageAvailable = safeStorage.isEncryptionAvailable() &&
+      !(process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')
+  } catch {
+    secureStorageAvailable = false
+  }
+  checks.push(diagnosticCheck(
+    'secure_storage',
+    'technical',
+    'Armazenamento seguro local',
+    secureStorageAvailable ? 'passed' : isWindows ? 'failed' : 'blocked',
+    secureStorageAvailable
+      ? 'O armazenamento criptografado do sistema está disponível.'
+      : isWindows
+        ? 'O Windows não disponibilizou o armazenamento criptografado para o A1.'
+        : 'A proteção do A1 deve ser confirmada no Windows da empresa.',
+  ))
+
+  let localCertificate = null
+  let certificateValidation = null
+  if (!isWindows) {
+    checks.push(diagnosticCheck(
+      'local_certificate',
+      'technical',
+      'Certificado A1 local',
+      'blocked',
+      'O A1 será verificado somente no Windows da empresa; nenhum arquivo é procurado neste computador.',
+    ))
+    checks.push(diagnosticCheck(
+      'certificate_private_key',
+      'technical',
+      'Assinatura local da chave privada',
+      'blocked',
+      'A chave privada só será testada localmente no Windows após configurar o A1.',
+    ))
+    checks.push(diagnosticCheck(
+      'mtls_soap',
+      'homologation',
+      'mTLS e SOAP da SEFAZ-MA',
+      'blocked',
+      'Requer A1 válido configurado no Windows da empresa. Nenhuma NF-e será transmitida.',
+    ))
+    checks.push(diagnosticCheck(
+      'sefaz_status',
+      'homologation',
+      'Serviço de status da SEFAZ-MA',
+      'blocked',
+      'A consulta SOAP com certificado precisa ser executada no Windows da empresa.',
+    ))
+  } else {
+    try {
+      localCertificate = await loadLocalNfeCertificate()
+      if (!localCertificate) {
+        checks.push(diagnosticCheck(
+          'local_certificate',
+          'technical',
+          'Certificado A1 local',
+          'blocked',
+          'Nenhum A1 está configurado neste computador.',
+        ))
+      } else {
+        certificateValidation = fiscal.validateCertificate(
+          localCertificate.certificateBase64,
+          localCertificate.password,
+        )
+        const certificateCnpj = String(certificateValidation.cnpj || '').replace(/\D/g, '')
+        const savedCnpj = String(localCertificate.cnpj || '').replace(/\D/g, '')
+        const issuerCnpj = String(expectedCnpj || '').replace(/\D/g, '')
+        const cnpjMatches = /^\d{14}$/.test(certificateCnpj) &&
+          certificateCnpj === savedCnpj &&
+          (!/^\d{14}$/.test(issuerCnpj) || certificateCnpj === issuerCnpj)
+        certificateMatchesIssuer = cnpjMatches
+        const certificateValid = certificateValidation.valid &&
+          certificateValidation.hasCnpj &&
+          certificateValidation.hasClientAuth &&
+          cnpjMatches
+        checks.push(diagnosticCheck(
+          'local_certificate',
+          'technical',
+          'Certificado A1 local',
+          certificateValid ? 'passed' : 'failed',
+          certificateValid
+            ? 'A1 descriptografado, dentro da validade, com chave privada e CNPJ correspondente.'
+            : 'A1 inválido, expirado, sem autenticação TLS de cliente ou incompatível com o emitente.',
+        ))
+      }
+    } catch {
+      checks.push(diagnosticCheck(
+        'local_certificate',
+        'technical',
+        'Certificado A1 local',
+        'failed',
+        'Não foi possível acessar o A1 criptografado neste computador. Reconfigure-o pela tela fiscal.',
+      ))
+    }
+
+    if (certificateValidation) {
+      const expiresAt = certificateValidation.expiresAt
+      const daysRemaining = expiresAt instanceof Date && Number.isFinite(expiresAt.getTime())
+        ? Math.floor((expiresAt.getTime() - Date.now()) / 86_400_000)
+        : null
+      checks.push(diagnosticCheck(
+        'certificate_expiry',
+        'technical',
+        'Validade do certificado',
+        daysRemaining === null || daysRemaining < 0
+          ? 'failed'
+          : daysRemaining <= 30
+            ? 'warning'
+            : 'passed',
+        daysRemaining === null
+          ? 'Não foi possível confirmar a data de vencimento do A1.'
+          : daysRemaining < 0
+            ? 'O A1 está vencido.'
+            : daysRemaining <= 30
+              ? 'O A1 vence em até 30 dias; providencie a renovação.'
+              : 'O A1 está dentro da validade.',
+        daysRemaining === null ? undefined : `${daysRemaining} dia(s) restantes`,
+      ))
+    } else {
+      checks.push(diagnosticCheck(
+        'certificate_expiry',
+        'technical',
+        'Validade do certificado',
+        localCertificate ? 'failed' : 'blocked',
+        localCertificate
+          ? 'Não foi possível confirmar a validade do A1 local.'
+          : 'A validade será verificada após configurar um A1 válido.',
+      ))
+    }
+
+    if (localCertificate && certificateValidation?.valid && certificateMatchesIssuer) {
+      const signing = fiscal.testLocalCertificateSignature({
+        certificateBase64: localCertificate.certificateBase64,
+        certificatePassword: localCertificate.password,
+      })
+      checks.push(diagnosticCheck(
+        'certificate_private_key',
+        'technical',
+        'Assinatura local da chave privada',
+        signing.success ? 'passed' : 'failed',
+        signing.success
+          ? 'A chave privada assinou e verificou um desafio local; nenhuma chave ou assinatura foi armazenada.'
+          : 'Não foi possível assinar e verificar o desafio local com a chave privada.',
+        signing.success ? signing.algorithm : undefined,
+      ))
+    } else {
+      checks.push(diagnosticCheck(
+        'certificate_private_key',
+        'technical',
+        'Assinatura local da chave privada',
+        'blocked',
+        'Configure um A1 válido para testar a chave privada localmente.',
+      ))
+    }
+
+    if (localCertificate && certificateValidation?.valid && certificateMatchesIssuer) {
+      try {
+        const result = await fiscal.testNfeHomologationConnection({
+          certificadoBase64: localCertificate.certificateBase64,
+          certificadoSenha: localCertificate.password,
+        })
+        checks.push(diagnosticCheck(
+          'mtls_soap',
+          'homologation',
+          'mTLS e SOAP da SEFAZ-MA',
+          'passed',
+          'A SEFAZ respondeu à consulta SOAP usando o certificado A1. Isso não comprova credenciamento.',
+        ))
+        checks.push(diagnosticCheck(
+          'sefaz_status',
+          'homologation',
+          'Serviço de status da SEFAZ-MA',
+          result.success ? 'passed' : 'warning',
+          result.success
+            ? 'O serviço de status retornou serviço disponível; isso não autoriza uma NF-e.'
+            : 'A consulta SOAP respondeu, mas o código não indica serviço disponível.',
+          typeof result.status === 'string' ? `cStat ${result.status}` : undefined,
+        ))
+      } catch (error) {
+        const errorCategory = fiscal.classifyNfeConnectionError(error)
+        checks.push(diagnosticCheck(
+          'mtls_soap',
+          'homologation',
+          'mTLS e SOAP da SEFAZ-MA',
+          'failed',
+          'A consulta SOAP autenticada não foi concluída. Consulte o relatório e valide rede, TLS e A1.',
+          errorCategory,
+        ))
+        checks.push(diagnosticCheck(
+          'sefaz_status',
+          'homologation',
+          'Serviço de status da SEFAZ-MA',
+          'blocked',
+          'Sem resposta SOAP válida não é possível determinar o status do serviço.',
+        ))
+      }
+    } else {
+      checks.push(diagnosticCheck(
+        'mtls_soap',
+        'homologation',
+        'mTLS e SOAP da SEFAZ-MA',
+        'blocked',
+        'Requer A1 válido configurado no Windows da empresa. Nenhuma NF-e será transmitida.',
+      ))
+      checks.push(diagnosticCheck(
+        'sefaz_status',
+        'homologation',
+        'Serviço de status da SEFAZ-MA',
+        'blocked',
+        'A consulta SOAP com certificado precisa ser executada no Windows da empresa.',
+      ))
+    }
+  }
+
+  try {
+    const schemaFiles = fiscal.getNfeSchemaFileNames()
+    checks.push(diagnosticCheck(
+      'local_schemas',
+      'technical',
+      'Schemas XML NF-e',
+      schemaFiles.length ? 'passed' : 'failed',
+      schemaFiles.length
+        ? 'Schemas locais PL_010i carregados sem buscar dependências pela rede.'
+        : 'Nenhum schema NF-e local foi encontrado.',
+      `${schemaFiles.length} arquivo(s)`,
+    ))
+  } catch {
+    checks.push(diagnosticCheck(
+      'local_schemas',
+      'technical',
+      'Schemas XML NF-e',
+      'failed',
+      'Não foi possível carregar os schemas XML locais.',
+    ))
+  }
+
+  const tlsResult = await testPublicSefazTls(fiscal.NFE_MA_HOMOLOGATION_STATUS_ENDPOINT)
+  checks.push(diagnosticCheck(
+    'sefaz_tls_public',
+    'homologation',
+    'TLS público do endpoint SEFAZ-MA',
+    tlsResult.authorized ? 'passed' : 'failed',
+    tlsResult.authorized
+      ? `Certificado TLS público validado; HTTP ${tlsResult.statusCode}. A resposta HTTP não confirma mTLS, disponibilidade SOAP ou credenciamento.`
+      : 'Não foi possível validar o certificado TLS público do endpoint.',
+    tlsResult.authorized
+      ? `HTTP ${tlsResult.statusCode}`
+      : tlsResult.errorCode,
+  ))
+
+  checks.push(diagnosticCheck(
+    'fiscal_module',
+    'technical',
+    'Módulo fiscal',
+    typeof fiscal.testNfeHomologationConnection === 'function' &&
+      typeof fiscal.emitNfeHomologation === 'function'
+      ? 'passed'
+      : 'failed',
+    typeof fiscal.testNfeHomologationConnection === 'function' &&
+      typeof fiscal.emitNfeHomologation === 'function'
+      ? 'Módulo NF-e carregado; emissão não foi executada pelo diagnóstico.'
+      : 'O módulo fiscal não carregou todas as funções esperadas.',
+  ))
+
+  if (isWindows) {
+    try {
+      const printers = await listWindowsPrinters()
+      const thermalDetected = printers.some(printer =>
+        /epson|tm-|t20|t88|tmt|receipt/i.test(`${printer.name} ${printer.driver}`)
+      )
+      checks.push(diagnosticCheck(
+        'printer_detection',
+        'technical',
+        'Impressora térmica',
+        thermalDetected ? 'passed' : 'warning',
+        thermalDetected
+          ? 'Foi detectado um nome de impressora/driver compatível com impressora térmica.'
+          : printers.length
+            ? 'Impressoras encontradas, mas nenhuma foi identificada como térmica; confirme e imprima o teste manualmente.'
+            : 'Nenhuma impressora foi encontrada no Windows.',
+        `${printers.length} impressora(s)`,
+      ))
+    } catch {
+      checks.push(diagnosticCheck(
+        'printer_detection',
+        'technical',
+        'Impressora térmica',
+        'failed',
+        'O Windows não permitiu consultar as impressoras instaladas.',
+      ))
+    }
+  } else {
+    checks.push(diagnosticCheck(
+      'printer_detection',
+      'technical',
+      'Impressora térmica',
+      'blocked',
+      'A detecção e impressão devem ser testadas no Windows da empresa.',
+    ))
+  }
+
+  checks.push(diagnosticCheck(
+    'nfe_authorization',
+    'homologation',
+    'Autorização real NF-e 55',
+    'blocked',
+    'Nenhuma NF-e foi transmitida neste diagnóstico. Autorização exige uma emissão de homologação separada e autorizada pelo responsável.',
+  ))
+  checks.push(diagnosticCheck(
+    'accreditation',
+    'accreditation',
+    'Credenciamento NF-e 55',
+    'blocked',
+    'O diagnóstico técnico não confirma credenciamento. Solicite confirmação formal à SEFAZ-MA ou ao contador.',
+  ))
+  checks.push(diagnosticCheck(
+    'production',
+    'production',
+    'Emissão em produção',
+    'blocked',
+    'Produção permanece bloqueada e não pode ser habilitada pelo diagnóstico.',
+  ))
+  return checks
+}
+
 function stopBridge() {
   if (bridgeServer) {
     bridgeServer.close()
@@ -518,6 +935,51 @@ function startBridge(portIndex = 0) {
       return sendJson(response, 403, { error: 'Cliente Electron não autenticado' })
     }
     const url = new URL(request.url || '/', 'http://127.0.0.1')
+    if (request.method === 'GET' && url.pathname === '/diagnostics/history') {
+      try {
+        const reports = await readDiagnosticHistory(app.getPath('userData'))
+        return sendJson(response, 200, { reports })
+      } catch (error) {
+        return sendJson(response, 500, {
+          error: error instanceof Error ? error.message : 'Não foi possível ler o histórico local.',
+        })
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/diagnostics/run') {
+      try {
+        const body = await readJson(request)
+        const expectedCnpj = String(body.expectedCnpj || '').replace(/\D/g, '')
+        if (expectedCnpj && !/^\d{14}$/.test(expectedCnpj)) {
+          return sendJson(response, 400, { error: 'O CNPJ do emitente informado para comparação é inválido.' })
+        }
+        const contextChecks = Array.isArray(body.contextChecks) ? body.contextChecks : []
+        if (contextChecks.length > 12) {
+          return sendJson(response, 400, { error: 'O contexto do diagnóstico contém verificações demais.' })
+        }
+        const startedAt = new Date().toISOString()
+        const desktopChecks = await runDesktopDiagnosticChecks(expectedCnpj)
+        const report = sanitizeReport({
+          id: crypto.randomUUID(),
+          startedAt,
+          completedAt: new Date().toISOString(),
+          platform: process.platform,
+          platformVersion: os.version(),
+          electronVersion: process.versions.electron || 'unknown',
+          environment: 'homologacao',
+          productionEnabled: false,
+          nfeTransmitted: false,
+          numberReserved: false,
+          checks: [...contextChecks, ...desktopChecks],
+        })
+        const reports = await saveDiagnosticReport(app.getPath('userData'), report)
+        return sendJson(response, 200, { success: true, report, reports })
+      } catch (error) {
+        return sendJson(response, 500, {
+          success: false,
+          error: error instanceof Error ? error.message : 'Não foi possível executar o diagnóstico local.',
+        })
+      }
+    }
     if (request.method === 'GET' && url.pathname === '/health') {
       return sendJson(response, 200, {
         status: 'online',

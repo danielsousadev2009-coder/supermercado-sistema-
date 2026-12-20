@@ -42,6 +42,72 @@ test('keeps A1 secrets local and rejects removal/replacement leaks at bridge bou
   assert.doesNotMatch(supabaseSource, /privateKey|private_key|certificatePassword|certificadoSenha/)
 })
 
+test('exposes secret-free fiscal RPC wrappers and locks legacy password functions away from API roles', () => {
+  const migration = fs.readFileSync(
+    path.resolve(__dirname, '../../../supabase/migrations/202612200007_a1_local_only_rpc.sql'),
+    'utf8',
+  )
+
+  assert.match(migration, /create schema if not exists zenira_private/)
+  assert.match(migration, /revoke all on schema zenira_private from public, anon, authenticated, service_role/i)
+  assert.match(migration, /revoke all on function zenira_private\.save_fiscal_configuration_vault_legacy[\s\S]*?from public, anon, authenticated, service_role/i)
+  assert.match(migration, /revoke all on function zenira_private\.save_nfce_configuration_vault_legacy[\s\S]*?from public, anon, authenticated, service_role/i)
+  assert.match(migration, /revoke all on function zenira_private\.save_nfe_connection_profile_vault_legacy[\s\S]*?from public, anon, authenticated, service_role/i)
+  assert.match(migration, /notify pgrst, 'reload schema'/i)
+  assert.doesNotMatch(migration, /delete\s+from\s+vault\.secrets|vault\.delete_secret/i)
+  assert.match(migration, /revoke all on function public\.save_fiscal_configuration[\s\S]*?from public, anon, authenticated, service_role/i)
+
+  for (const functionName of [
+    'save_fiscal_configuration',
+    'save_nfce_configuration',
+    'save_nfe_connection_profile',
+  ]) {
+    const functionBlock = migration.match(
+      new RegExp(`create or replace function public\\.${functionName}\\([\\s\\S]*?\\n\\$\\$;`, 'i'),
+    )?.[0]
+    assert.ok(functionBlock, `missing safe wrapper for ${functionName}`)
+    assert.match(functionBlock, /security definer/i)
+    assert.match(functionBlock, /perform zenira_private\./i)
+    assert.match(functionBlock, /null\s*\n\s*\);/i)
+    assert.doesNotMatch(functionBlock, /certificate_password|vault\.(create|update)_secret/i)
+  }
+})
+
+test('keeps homologation activation owner-only and production blocked', () => {
+  const migration = fs.readFileSync(
+    path.resolve(__dirname, '../../../supabase/migrations/202612200006_nfe_homologation_activation.sql'),
+    'utf8',
+  )
+  const webSource = fs.readFileSync(
+    path.resolve(__dirname, '../../web/src/App.tsx'),
+    'utf8',
+  )
+  const verification = fs.readFileSync(
+    path.resolve(__dirname, '../../../supabase/verification/verify_nfe_homologation_activation.sql'),
+    'utf8',
+  )
+
+  assert.match(migration, /set_nfe_homologation_enabled\(p_enabled boolean\)/)
+  assert.match(migration, /role = 'owner'/)
+  assert.match(migration, /v_config\.environment <> 'homologacao'/)
+  assert.match(migration, /profile\.tax_confirmed_by is null/)
+  assert.match(migration, /nfe_authorization_mode = case when p_enabled then 'homologacao' else 'blocked' end/)
+  assert.match(migration, /fiscal_configurations_nfe_nature_operation_length_check/)
+  assert.match(migration, /nfe_enabled = false/)
+  assert.match(migration, /nfe_nature_operation/)
+  assert.doesNotMatch(migration, /set\s+environment\s*=\s*'producao'/i)
+  assert.match(webSource, /save_nfe_nature_operation/)
+  assert.match(webSource, /set_nfe_homologation_enabled/)
+  assert.match(webSource, /Habilitar somente homologação/)
+  assert.match(webSource, /Conexão e Banco de Dados/)
+  assert.match(webSource, /não aplica migrations/i)
+  assert.match(verification, /reserve_nfe_homologation_document/)
+  assert.match(verification, /fiscal_documents_nfe_authorized_protocol_format_check/)
+  assert.match(verification, /guard_nfe_homologation_emission/)
+  assert.match(webSource, /const installationSteps:[\s\S]*?\n\]/)
+  assert.equal((webSource.match(/\{ title: '[^']+', description:/g) || []).length, 12)
+})
+
 const validRequest = {
   environment: 'homologacao',
   cnpj: '11222333000181',

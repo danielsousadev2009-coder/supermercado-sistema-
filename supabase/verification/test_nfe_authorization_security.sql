@@ -20,6 +20,16 @@ begin
     raise exception 'Missing unique authorized-sale index';
   end if;
 
+  if not exists (
+    select 1
+    from pg_constraint
+    where conrelid = 'public.fiscal_documents'::regclass
+      and conname = 'fiscal_documents_nfe_authorized_protocol_format_check'
+      and pg_get_constraintdef(oid) like '%protocol ~ ''^[0-9]{15}$''%'
+  ) then
+    raise exception 'Missing exact 15-digit NF-e authorization protocol constraint';
+  end if;
+
   select pg_get_functiondef(
     'public.record_nfe_homologation_result(uuid,text,text,text,text,text,text,text,text,timestamptz,text,text)'::regprocedure
   ) into v_function_definition;

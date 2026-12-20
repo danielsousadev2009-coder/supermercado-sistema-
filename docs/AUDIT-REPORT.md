@@ -1,5 +1,116 @@
 # Relatorio de auditoria tecnica
 
+## Atualizacao da execucao em 20/12/2026
+
+Esta atualizacao prevalece sobre observacoes historicas contraditorias nas secoes
+abaixo. Ela reflete apenas verificacoes locais desta execucao; nenhum banco
+remoto, certificado da empresa ou computador Windows foi alterado. O Supabase
+foi consultado somente com a chave publica e requisicoes GET de zero linhas.
+
+| Area | Estado atual e evidencia |
+| --- | --- |
+| NF-e 55 | Preparada para testes locais, mas nao operacional em homologacao ou producao. Emissao de producao permanece bloqueada; nenhuma nota foi transmitida ou autorizada. |
+| Endpoint MA | O provedor mapeia homologacao e producao de MA para SVAN. A lista oficial SVRS confirma os endpoints de status. `?wsdl` retornar HTTP 403 nao comprova falha do SOAP; POST SOAP com mTLS nao foi testado por falta do A1. |
+| Schema XSD | O pacote npm `@brasil-fiscal/nfe` 2.0.9 fornece schemas PL_009 antigos. O aplicativo agora usa os cinco XSDs NF-e do pacote oficial PL_010i v1.02, publicado em 07/12/2026. O teste de `competApur` do grupo IBS/CBS passa contra esse schema. A NT 2025.002 v1.61 atualiza regras de validacao e nao e substituida pela validacao XSD. |
+| Certificado A1 | O segredo e armazenado localmente com `safeStorage`; o codigo confere PFX/P12, senha, validade, ICP-Brasil, chave privada, assinatura, uso de TLS e CNPJ. O A1 da empresa nao foi carregado. Cadeia confiavel no Windows e handshake mTLS ainda dependem do teste na maquina da empresa. |
+| RPCs fiscais legadas | O fluxo atual do Electron nao envia o PFX nem a senha A1. A migration local `202612200007_a1_local_only_rpc.sql` preserva as implementacoes antigas em schema privado sem acesso pelas roles da API e oferece RPCs compativeis sem parametro de senha; as configuracoes continuam owner-only e a emissao continua bloqueada. Ela nao foi executada em PostgreSQL nem aplicada remotamente. Os segredos antigos do Vault nao sao apagados; `supabase/verification/audit_legacy_a1_vault.sql` conta referencias/registros sem ler valores. |
+| Credenciamento e produtos | Credenciamento NF-e 55 nao confirmado. A ultima consulta relatada encontrou 7 produtos ativos sem confirmacao fiscal completa (6 sem perfil e 1 incompleto); esse estado nao foi consultado novamente nesta execucao. |
+| Historico fiscal | Adicionada a migration `202612200001_nfe_sales_profile_history.sql`, com snapshots append-only e leitura limitada a proprietarios/gerentes. Nao foi aplicada ao Supabase remoto; a interface indicara quando a migration estiver ausente. |
+| Assistente e conexao | Implementados o guia de 12 etapas e a tela **Conexao e Banco de Dados**, ambos com testes somente leitura e estados baseados em evidencias. O guia salva sua etapa localmente; o teste de banco verifica tambem as tabelas operacionais de caixa e idempotencia. Nao lista um historico de migrations que o projeto remoto nao mantem. |
+| Migration 006 | O arquivo local adiciona tres colunas, uma constraint de comprimento idempotente e duas RPCs owner-only. A natureza da operacao e auditada; mudanca nela bloqueia homologacao ate nova habilitacao. A RPC de ativacao valida somente homologacao, cadastro, numeracao e confirmacao dos perfis ativos; a interface acrescenta A1 local valido e consulta SEFAZ. Nenhuma tabela de negocio e reescrita na aplicacao da migration. Os tres campos novos foram aceitos pelo schema remoto em consulta GET sem linhas; as RPCs, grants e constraint nao puderam ser confirmados com a chave publica. Nao assumir que a migration inteira esteja aplicada. |
+| Protecao de retransmissao NF-e | Durante a preparacao do push foi encontrado que o arquivo local `202612200004_nfe_reservation_guard.sql` continha por engano o conteudo da migration 003 de idempotencia. O arquivo 004 foi corrigido para substituir a RPC de reserva e bloquear vendas ja autorizadas ou com transmissao pendente, mantendo o bloqueio da configuracao fiscal. Como o usuario informou ter executado as migrations 001-007 antes desta correcao, a aplicacao remota do guard 004 precisa ser confirmada pela definicao da RPC; nao assumir que o nome 004 executado continha este guard. |
+| Validacao do protocolo | A auditoria encontrou que o verificador Edge e a RPC SQL aceitavam protocolo numerico com qualquer comprimento, enquanto o Electron exige 15 digitos. A Edge Function agora exige exatamente 15; adicionada a migration local `202612200005_nfe_protocol_format_guard.sql` com constraint `NOT VALID` para impedir novas autorizacoes NF-e sem protocolo de 15 digitos. Ainda nao aplicada nem testada no Supabase remoto. |
+| Supabase | A URL configurada aponta para o projeto `jqcbwpxcprkcgslsahrx`; Auth health respondeu HTTP 200. Consultas REST `GET ...?limit=0` aceitaram as colunas consultadas de lojas, membros, produtos, vendas, fiscal e perfis tributarios sem ler linhas. A API retornou `PGRST205` para `cash_register_sessions`, `cash_register_movements` e `sale_idempotency_requests`: nao aparecem no cache de schema REST; pode ser migration ausente ou cache desatualizado. Consultas anonimas de DFe retornaram 401 por permissao, o que nao prova ausencia. A tabela `supabase_migrations.schema_migrations` nao existe; migrations manuais podem nao ter registro. 004 foi reportada como aplicada pelo usuario; 005 nao verificada; 006 tem colunas presentes, mas funcoes/constraint nao verificadas. Nao houve sessao autenticada nem consulta a catalogo privilegiado. |
+| Windows | `apps/desktop/scripts/validate-windows-install.ps1` prepara instalacao isolada, verifica o health bridge e coleta confirmacao manual de login/leitura do banco, PDV sem finalizar venda, persistencia de dados/A1 apos reinicio, status SEFAZ e impressora. O script e o instalador precisam ser executados no Windows real. |
+| Dependencias | `npm audit` e `npm audit --omit=dev`: 0 vulnerabilidades. Atualizados `@electron/asar` 4.3.4, `@electron/universal` 3.0.6 e `minimatch` 11.0.18; o adaptador local `rimraf-compat` preserva callback, `sync` e `maxBusyTries` exigidos por `temp`, usando `rimraf` 6.1.5. `semver` permanece corrigido em 7.8.6. |
+| Inventario e testes | Ha 30 arquivos SQL de migration no worktree local; isso nao equivale ao estado remoto. Testes Node, build web/TypeScript e Electron NSIS x64 passaram anteriormente; apos corrigir a migration 004, a suite deve ser repetida antes do commit. `npm audit`: zero vulnerabilidades. `psql`/Supabase CLI nao estao disponiveis e o socket Docker nega acesso; migrations e smoke SQL nao foram executados em PostgreSQL. |
+| Diagnostico executavel | Criado `diagnostics/supabase-final/` com auditoria read-only do catalogo, RLS, policies, grants, triggers, indices, constraints, migrations fiscais, RPCs A1 e Vault, mais matriz das 30 migrations e modelo de relatório. O runner exige `psql` e `DATABASE_URL`; não aplica migrations. |
+| Instalador final | `apps/desktop/dist/SuperMarket-1.0.4-Setup.exe`, NSIS x64, 121352590 bytes, SHA-256 `945f93eba7c3bc24a251f337f64596b59725f072be799588e79e1a4850d8dfd0`. Compilado no Linux; sem assinatura Authenticode e sem teste/instalacao em Windows. |
+
+Fontes tecnicas oficiais: [servicos NF-e/SVRS](https://dfe-portal.svrs.rs.gov.br/Nfe/Servicos) e [documentos e schemas NF-e/SVRS](https://dfe-portal.svrs.rs.gov.br/Nfe/Documentos).
+
+**Conclusao atual:** nao declarar o sistema pronto para emitir NF-e autorizada. Ainda dependem de acoes externas o teste no Windows, A1 real com mTLS, credenciamento, revisao tributaria dos produtos, aplicacao autorizada das migrations pendentes e uma autorizacao real de homologacao.
+
+### Auditoria da migration 006 e verificacao remota
+
+- A migration adiciona `nfe_nature_operation`, `nfe_homologation_enabled_at` e
+  `nfe_homologation_enabled_by` em `fiscal_configurations`, mais uma constraint
+  nomeada de tamanho da natureza da operacao. Nao cria tabela, trigger ou policy.
+- Cria/substitui RPCs owner-only: salvar a natureza limpa a habilitacao anterior
+  e grava auditoria; habilitar exige `environment = 'homologacao'` e valida
+  dados fiscais, numeracao, natureza e existencia/confirmacao dos perfis dos
+  produtos ativos. Desabilitar bloqueia a autorizacao. A RPC nao verifica A1,
+  assinatura local, conectividade SEFAZ ou credenciamento: esses estados nao
+  podem ser inferidos do banco.
+- Depende de tabelas/campos de migrations anteriores: `stores`,
+  `store_members`, `fiscal_configurations`, `fiscal_audit_logs`, `products`,
+  `product_nfe_sales_profiles` e os campos de confirmacao fiscal adicionados
+  pela migration 027. Executar somente em ordem apos validar essas dependencias.
+- O DDL usa `IF NOT EXISTS`/`CREATE OR REPLACE` e a constraint e criada por nome,
+  entao a aplicacao repetida nao deve duplicar o DDL. As RPCs so alteram dados
+  quando chamadas; a migration em si nao reescreve registros de negocio. Ainda
+  assim, nao executar sem comparar o estado remoto, backup e autorizacao.
+- A migration 004 continua sendo a protecao de reserva contra duplicidade e
+  transmissao incerta; 005 impede novos protocolos fora de 15 digitos; 026
+  mantem a barreira server-side de producao. 005 e 006 nao substituem esses
+  guardas. O verificador SQL atualizado e somente leitura e inspeciona 004, 005,
+  006 e 026, mas nao foi executado porque nao ha conexao privilegiada/PostgreSQL.
+- As consultas remotas sem linhas confirmam apenas disponibilidade de Auth,
+  acesso ao projeto configurado e exposicao de algumas colunas/tabelas pela API.
+  Nao confirmam migrations completas, politicas/RLS, funcoes, grants, triggers,
+  constraints, dados dos sete produtos ou identidade do projeto esperada pela
+  empresa. As tres tabelas PGRST205 devem ser verificadas com uma sessao
+  autenticada/diagnostico do aplicativo; nao reaplicar migrations as cegas.
+
+### Procedimento seguro para preparar o Supabase
+
+1. Um responsavel confirma que o host `jqcbwpxcprkcgslsahrx.supabase.co` e o
+   projeto esperado pela empresa. O ref coincide com o arquivo local de projeto,
+   mas essa coincidencia nao confirma a identidade esperada pelo supermercado.
+2. Fazer backup recuperavel do banco e testar a restauracao em ambiente isolado.
+   Guardar dump/backup e credenciais fora do app e com acesso restrito.
+3. Com acesso autenticado de leitura ao catalogo, comparar tabelas, colunas,
+   constraints, triggers, funcoes, ACLs e policies com as 30 migrations locais.
+   Nao usar a chave anon nem `PGRST205` como inventario completo.
+4. As tabelas `cash_register_sessions`, `cash_register_movements` e
+   `sale_idempotency_requests` nao foram encontradas no cache REST. Confirmar no
+   catalogo se faltam as migrations 002/003 ou se basta atualizar o cache.
+   conferir 004 (reportada pelo usuario), 005, 006 e 007 individualmente; colunas de
+   006 estao visiveis, mas suas funcoes/grants/constraint nao foram verificadas.
+5. Em uma copia restaurada, executar somente as migrations comprovadamente
+   pendentes em ordem cronologica e os testes SQL correspondentes, conferindo o
+   rollback dos smoke tests. Para 006, executar
+   `supabase/verification/verify_nfe_homologation_activation.sql` depois dos
+   guardas 004, 005 e 026.
+   Antes de 007, conferir os tres RPCs legados e executar
+   `supabase/verification/audit_legacy_a1_vault.sql` para obter somente contagens.
+   Aplicar 007 apenas apos backup e em ambiente de teste; depois executar
+   `verify_nfe_local_certificate_only.sql` e `test_nfe_connection_profile.sql`.
+   A migration move as funcoes com senha para `zenira_private`, revoga acesso das
+   roles da API e cria assinaturas sem senha; nao apaga Vault secrets existentes.
+6. Somente com autorizacao expressa, aplicar no projeto confirmado a mesma lista
+   pendente, uma vez, com backup valido. Fazer verificacao read-only e refresh do
+   cache PostgREST apenas se o catalogo confirmar que as tabelas existem.
+7. Entrar no Zenira com uma conta autorizada e testar a tela **Conexao e Banco
+   de Dados**. Ela comprova somente os acessos que executa; nao enumera migrations
+   nem substitui verificacao do catalogo.
+
+## Complemento da auditoria da interface comercial
+
+- As telas existentes de estoque, compras, fornecedores, financeiro, relatorios e equipamentos agora estao acessiveis pela navegacao autenticada; a configuracao de dados da empresa direciona para o cadastro fiscal ja persistido no Supabase.
+- O Dashboard nao exibe mais "sistema operacional/Supabase conectado" como estado fixo. Falhas nas consultas aparecem como falha, e o status leva a Central de Validacao. O filtro de produtos agora filtra ativos, inativos e estoque baixo.
+- O papel exibido no perfil vem da membership do usuario na loja atual; deixa de afirmar que todo usuario e administrador.
+- Testes de impressora e Local Bridge executam verificacoes locais. O teste de leitor recebe entrada de teclado, mas nao prova que a origem e um leitor fisico; a balanca permanece verificacao manual porque exige protocolo/porta configurados.
+- Implementada localmente a migration `202612200002_cash_register_sessions.sql`: abertura, sangria/suprimento, fechamento com diferenca, resumo server-side, auditoria do operador, anexacao transacional de vendas ao caixa e inclusao automatica de pagamentos/recebimentos financeiros em dinheiro. O PDV bloqueia a finalizacao se nao confirmar uma sessao ativa. A migration e o teste transacional ainda nao foram executados.
+- Implementada localmente a migration `202612200003_sales_idempotency.sql`: chave idempotente obrigatoria para vendas comuns e fiado, bloqueio concorrente por chave, rejeicao de payload alterado e consulta de recuperacao que espera uma tentativa em andamento. O PDV guarda apenas a chave aleatoria localmente, reconsulta apos reiniciar e conserva o mesmo identificador em repeticoes da mesma operacao. Migration e smoke tests ainda nao executados; nao considerar validado ate aplicar em banco de teste e confirmar os resultados. Split de pagamentos e cancelamento/troca/devolucao nao estao implementados.
+- A tela nao administra usuarios/papeis; o banco define owner/manager/operator e as escritas existentes usam RLS/RPCs. Foram corrigidas consultas de membership que escolhiam uma loja arbitraria para usar a loja retornada por `current_store_id()`.
+- A revisao estatica local nao encontrou SQL dinamico (`EXECUTE`) nas migrations nem uso de `eval`/HTML injetado no renderer. Isso nao certifica o RLS: o estado remoto, o historico aplicado, o teste cruzado com usuarios reais, backup/restauracao e trilha de auditoria completa seguem pendentes.
+- A suite existente e composta por testes Node/fiscais/diagnosticos; nao ha suite E2E autenticada contra Supabase nesta maquina. Nenhum fluxo que exige conta real, banco remoto, certificado, impressora ou SEFAZ foi simulado como validacao real.
+- A tela fiscal mostra uma lista de prontidao para producao. Credenciamento e autorizacao expressa continuam pendentes por definicao; homologacao, perfis, conexao e documentos mostram apenas o que foi consultado, sem habilitar producao.
+- Ainda nao ha integracao automatica PDV -> NF-e 55 em producao, nem fluxo implementado/validado para cancelamento ou inutilizacao de NF-e. As vendas comerciais continuam separadas da autorizacao fiscal. Nenhuma autorizacao, credenciamento, revisao tributaria ou validacao Windows foi presumida.
+
+As secoes abaixo sao o relatorio historico da auditoria anterior; referencias a endpoints, schemas, certificados, contagens de audit e status de emissao podem estar desatualizadas e nao devem prevalecer sobre esta atualizacao.
+
 ## Conclusao executiva
 
 Esta auditoria encontrou falhas relevantes de isolamento entre lojas e permissoes de escrita no banco, alem de caminhos incompletos no PDV e na integracao NFC-e. O usuario informou ter aplicado as migrations 010 e 011 e executado o teste da importacao; os resultados nao foram inspecionados diretamente. A verificacao de isolamento RLS entre lojas continua pendente. Portanto, o sistema **nao esta certificado nem pronto para comercializacao ou emissao fiscal em producao**.

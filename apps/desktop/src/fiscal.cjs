@@ -25,6 +25,15 @@ const NFE_MA_HOMOLOGATION_STATUS_ENDPOINT = getSefazUrl(
   'homologacao',
   'NFeStatusServico',
 )
+const NFE_AUTHORIZATION_STATUSES = new Set(['100', '150'])
+
+function isNfeAuthorizationStatus(status) {
+  return NFE_AUTHORIZATION_STATUSES.has(String(status || ''))
+}
+
+function isValidNfeAuthorizationProtocol(protocol) {
+  return /^\d{15}$/.test(String(protocol || ''))
+}
 
 function xmlElement(xml, name) {
   return new RegExp(`<${name}\\b[^>]*>[\\s\\S]*?</${name}>`).exec(xml)?.[0] || null
@@ -171,7 +180,7 @@ function validateSefazAuthorizationResult({
   if (!/^\d{44}$/.test(String(accessKey || '')) || !validNfeAccessKeyCheckDigit(accessKey)) {
     return fail('A chave de acesso NF-e é inválida.')
   }
-  if (!/^\d+$/.test(String(protocol || '')) || !['100', '150'].includes(String(sefazStatus))) {
+  if (!isValidNfeAuthorizationProtocol(protocol) || !isNfeAuthorizationStatus(sefazStatus)) {
     return fail('O retorno da SEFAZ não contém protocolo ou status de autorização válido.')
   }
   if (typeof signedXml !== 'string' || typeof authorizedXml !== 'string' ||
@@ -234,6 +243,119 @@ function validateSefazAuthorizationResult({
     return fail('O protocolo da SEFAZ não corresponde à chave, ao status ou ao conteúdo assinado.')
   }
   return { valid: true }
+}
+
+function validateNfeAuthorizationResult(result, { issuerCnpj, series, number } = {}) {
+  if (!isNfeAuthorizationStatus(result?.codigoStatus)) {
+    return {
+      valid: false,
+      error: 'A SEFAZ não retornou um cStat de autorização NF-e conhecido.',
+    }
+  }
+  return validateSefazAuthorizationResult({
+    signedXml: result.xmlAssinado,
+    authorizedXml: result.xmlProtocolado,
+    accessKey: result.chaveAcesso,
+    protocol: result.protocolo,
+    sefazStatus: result.codigoStatus,
+    environment: 'homologacao',
+    issuerCnpj,
+    series,
+    number,
+  })
+}
+
+function buildNfePostTransmissionFailure(error, result, signedXml) {
+  const accessKey = result?.chaveAcesso || String(signedXml || '').match(/Id="NFe(\d{44})"/)?.[1] || null
+  const detail = error instanceof Error ? error.message : 'Falha inesperada.'
+  const receipt = result?.recibo || null
+  return {
+    success: false,
+    status: 'transmission_error',
+    sefazStatus: result?.codigoStatus || null,
+    error: `A resposta da SEFAZ foi recebida, mas o processamento local não terminou: ${detail}.${receipt ? ` Recibo ${receipt}.` : ''} Consulte esta NF-e antes de tentar novamente; a numeração pode ter sido consumida.`,
+    accessKey,
+    signedXml: result?.xmlAssinado || signedXml || null,
+    ...(receipt ? { receipt } : {}),
+    numberMayHaveBeenConsumed: true,
+  }
+}
+
+function resolveNfeReceiptResult(
+  transmission,
+  receiptResult,
+  { issuerCnpj, series, number } = {},
+) {
+  const accessKey = String(transmission?.chaveAcesso || '')
+  const protocols = Array.isArray(receiptResult?.protocolos) ? receiptResult.protocolos : []
+  const protocol = protocols.find(item => item?.chaveAcesso === accessKey)
+  if (String(receiptResult?.cStat) !== '104' || !protocol) {
+    return {
+      kind: 'pending',
+      sefazStatus: String(receiptResult?.cStat || ''),
+      message: String(receiptResult?.xMotivo || 'A SEFAZ ainda não disponibilizou o resultado do recibo.'),
+      accessKey,
+      receipt: transmission?.recibo || null,
+    }
+  }
+  if (!isNfeAuthorizationStatus(protocol.cStat)) {
+    if (!/^\d{3}$/.test(String(protocol.cStat || ''))) {
+      return {
+        kind: 'pending',
+        sefazStatus: String(protocol.cStat || ''),
+        message: 'A resposta do recibo contém um status inválido; consulte novamente antes de retransmitir.',
+        accessKey,
+        receipt: transmission?.recibo || null,
+      }
+    }
+    return {
+      kind: 'rejected',
+      sefazStatus: String(protocol.cStat),
+      message: String(protocol.xMotivo || 'A NF-e foi rejeitada no processamento do lote.'),
+      accessKey,
+      receipt: transmission?.recibo || null,
+    }
+  }
+  const xmlProtocolado = receiptResult.xmlProtocolado?.[accessKey]
+  if (!xmlProtocolado || !isValidNfeAuthorizationProtocol(protocol.protocolo)) {
+    return {
+      kind: 'pending',
+      sefazStatus: String(protocol.cStat),
+      message: 'A resposta do recibo não contém o protocolo/XML completo para confirmar a autorização.',
+      accessKey,
+      receipt: transmission?.recibo || null,
+    }
+  }
+  const validation = validateNfeAuthorizationResult({
+    xmlAssinado: transmission?.xmlAssinado,
+    xmlProtocolado,
+    chaveAcesso: accessKey,
+    protocolo: protocol.protocolo,
+    codigoStatus: protocol.cStat,
+  }, {
+    issuerCnpj,
+    series,
+    number,
+  })
+  if (!validation.valid) {
+    return {
+      kind: 'pending',
+      sefazStatus: String(protocol.cStat),
+      message: `A resposta de autorização não passou na validação local: ${validation.error} Consulte novamente antes de retransmitir.`,
+      accessKey,
+      receipt: transmission?.recibo || null,
+    }
+  }
+  return {
+    kind: 'authorized',
+    sefazStatus: String(protocol.cStat),
+    message: String(protocol.xMotivo || receiptResult.xMotivo || ''),
+    accessKey,
+    protocol: String(protocol.protocolo),
+    authorizedAt: protocol.dataRecebimento || null,
+    xmlProtocolado,
+    receipt: transmission?.recibo || null,
+  }
 }
 
 function createNfeAuthorizationAttestation({
@@ -973,55 +1095,109 @@ async function emitNfeHomologation({
       numberMayHaveBeenConsumed: !rejected,
     }
   }
-  const authorization = result.autorizada && result.codigoStatus === '100'
-    ? validateSefazAuthorizationResult({
-      signedXml: result.xmlAssinado,
-      authorizedXml: result.xmlProtocolado,
-      accessKey: result.chaveAcesso,
-      protocol: result.protocolo,
-      sefazStatus: result.codigoStatus,
-      environment: 'homologacao',
+  if (!result.autorizada && result.recibo) {
+    try {
+      const receiptResult = await provider.consultarRecibo(result.recibo, {
+        modelo: '55',
+        nfesAssinadas: [result.xmlAssinado],
+      })
+      const receiptResolution = resolveNfeReceiptResult(result, receiptResult, {
+        issuerCnpj: cnpj,
+        series: nfe.identificacao.serie,
+        number: nfe.identificacao.numero,
+      })
+      if (receiptResolution.kind === 'pending') {
+        return {
+          success: false,
+          status: 'transmission_error',
+          sefazStatus: receiptResolution.sefazStatus,
+          error: `${receiptResolution.message} Recibo ${result.recibo}. Consulte novamente antes de tentar outra transmissão.`,
+          accessKey: receiptResolution.accessKey,
+          signedXml: result.xmlAssinado,
+          receipt: result.recibo,
+          numberMayHaveBeenConsumed: true,
+        }
+      }
+      if (receiptResolution.kind === 'rejected') {
+        return {
+          success: false,
+          status: 'rejected',
+          sefazStatus: receiptResolution.sefazStatus,
+          error: receiptResolution.message,
+          accessKey: receiptResolution.accessKey,
+          signedXml: result.xmlAssinado,
+          receipt: result.recibo,
+          numberMayHaveBeenConsumed: true,
+        }
+      }
+      result = {
+        ...result,
+        autorizada: true,
+        codigoStatus: receiptResolution.sefazStatus,
+        motivo: receiptResolution.message,
+        chaveAcesso: receiptResolution.accessKey,
+        protocolo: receiptResolution.protocol,
+        dataAutorizacao: receiptResolution.authorizedAt
+          ? new Date(receiptResolution.authorizedAt)
+          : undefined,
+        xmlProtocolado: receiptResolution.xmlProtocolado,
+      }
+    } catch (error) {
+      return buildNfePostTransmissionFailure(error, result, signedXml)
+    }
+  }
+  try {
+    const authorization = validateNfeAuthorizationResult(result, {
       issuerCnpj: cnpj,
       series: nfe.identificacao.serie,
       number: nfe.identificacao.numero,
     })
-    : { valid: false, error: result.motivo || 'A SEFAZ não confirmou a autorização.' }
-  if (!authorization.valid) {
-    return {
-      success: false,
-      status: 'not_authorized',
-      sefazStatus: result.codigoStatus,
-      error: authorization.error,
-      accessKey: result.chaveAcesso,
-      signedXml: result.xmlAssinado,
+    if (!authorization.valid) {
+      const authorizationStatus = isNfeAuthorizationStatus(result.codigoStatus)
+      return {
+        success: false,
+        status: authorizationStatus ? 'transmission_error' : 'not_authorized',
+        sefazStatus: result.codigoStatus,
+        error: authorizationStatus
+          ? `A SEFAZ indicou possível autorização, mas a resposta não pôde ser validada: ${authorization.error} Consulte a situação antes de retransmitir.`
+          : authorization.error,
+        accessKey: result.chaveAcesso,
+        signedXml: result.xmlAssinado,
+        ...(authorizationStatus ? {
+          receipt: result.recibo || null,
+          numberMayHaveBeenConsumed: true,
+        } : {}),
+      }
     }
-  }
 
-  const danfe = await provider.danfe(result.xmlProtocolado)
-  const authorizationAttestation = createNfeAuthorizationAttestation({
-    documentId,
-    accessKey: result.chaveAcesso,
-    protocol: result.protocolo,
-    sefazStatus: result.codigoStatus,
-    authorizedAt: result.dataAutorizacao?.toISOString() || null,
-    signedXml: result.xmlAssinado,
-    authorizedXml: result.xmlProtocolado,
-    danfe,
-    privateKeyPem: privateKeyFromPfx(certificadoBase64, certificadoSenha),
-  })
-  return {
-    success: true,
-    status: 'authorized',
-    environment: 'homologacao',
-    sefazStatus: result.codigoStatus,
-    message: result.motivo,
-    accessKey: result.chaveAcesso,
-    protocol: result.protocolo,
-    authorizedAt: result.dataAutorizacao?.toISOString() || null,
-    signedXml: result.xmlAssinado,
-    authorizedXml: result.xmlProtocolado,
-    danfeBase64: danfe.toString('base64'),
-    authorizationAttestation,
+    const danfe = await provider.danfe(result.xmlProtocolado)
+    const authorizationAttestation = createNfeAuthorizationAttestation({
+      documentId,
+      accessKey: result.chaveAcesso,
+      protocol: result.protocolo,
+      sefazStatus: result.codigoStatus,
+      authorizedAt: result.dataAutorizacao?.toISOString() || null,
+      signedXml: result.xmlAssinado,
+      authorizedXml: result.xmlProtocolado,
+      danfe,
+      privateKeyPem: privateKeyFromPfx(certificadoBase64, certificadoSenha),
+    })
+    return {
+      success: true,
+      status: 'authorized',
+      environment: 'homologacao',
+      sefazStatus: result.codigoStatus,
+      message: result.motivo,
+      accessKey: result.chaveAcesso,
+      protocol: result.protocolo,
+      authorizedAt: result.dataAutorizacao?.toISOString() || null,
+      signedXml: result.xmlAssinado,
+      authorizedXml: result.xmlProtocolado,
+      danfeBase64: danfe.toString('base64'),
+      authorizationAttestation,
+    }
+  } catch (error) {
+    return buildNfePostTransmissionFailure(error, result, signedXml)
   }
 }
 
@@ -1055,21 +1231,26 @@ async function consultNfeHomologation({
     transport: createVerifiedSefazTransport(),
   })
   const result = await provider.consultarProtocolo(accessKey, signedXml)
-  if (!['100', '150'].includes(result.codigoStatus) || !result.xmlProtocolado || !result.protocolo) {
+  if (!isNfeAuthorizationStatus(result.codigoStatus) ||
+      !result.xmlProtocolado ||
+      !isValidNfeAuthorizationProtocol(result.protocolo)) {
     return {
       success: false,
-      status: 'not_authorized',
+      status: 'transmission_error',
       sefazStatus: result.codigoStatus,
-      message: result.motivo,
+      message: isNfeAuthorizationStatus(result.codigoStatus)
+        ? 'A SEFAZ indicou possível autorização, mas não retornou protocolo e XML completos. Mantenha a nota pendente e consulte novamente; não retransmita.'
+        : `${result.motivo || 'A consulta não confirmou uma autorização.'} O resultado permanece pendente; consulte novamente antes de retransmitir.`,
+      numberMayHaveBeenConsumed: true,
     }
   }
-  const authorization = validateSefazAuthorizationResult({
-    signedXml,
-    authorizedXml: result.xmlProtocolado,
-    accessKey,
-    protocol: result.protocolo,
-    sefazStatus: result.codigoStatus,
-    environment: 'homologacao',
+  const authorization = validateNfeAuthorizationResult({
+    xmlAssinado: signedXml,
+    xmlProtocolado: result.xmlProtocolado,
+    chaveAcesso: accessKey,
+    protocolo: result.protocolo,
+    codigoStatus: result.codigoStatus,
+  }, {
     issuerCnpj: certificateCnpj,
     series: Number(accessKey.slice(22, 25)),
     number: Number(accessKey.slice(25, 34)),
@@ -1137,6 +1318,8 @@ module.exports = {
   validateNfeDistributionRequest,
   buildNfeHomologationPayload,
   validateNfeHomologationRequest,
+  isNfeAuthorizationStatus,
+  isValidNfeAuthorizationProtocol,
   emitNfeHomologation,
   consultNfeHomologation,
   testNfeHomologationConnection,
@@ -1149,9 +1332,14 @@ module.exports = {
   createVerifiedSefazTransport,
   createForgeNfeCertificateProvider,
   validateSefazAuthorizationResult,
+  buildNfePostTransmissionFailure,
+  resolveNfeReceiptResult,
+  validateNfeAuthorizationResult,
   createNfeAuthorizationAttestation,
   createNfeSignatureDiagnostic: nfeSignatureDiagnostic.createNfeSignatureDiagnostic,
+  getNfeSchemaFileNames: nfeSignatureDiagnostic.getNfeSchemaFileNames,
   signNfeXmlDiagnostic: nfeSignatureDiagnostic.signNfeXmlDiagnostic,
+  testLocalCertificateSignature: nfeSignatureDiagnostic.testLocalCertificateSignature,
   verifyNfeSignatureDiagnostic: nfeSignatureDiagnostic.verifyNfeSignatureDiagnostic,
   createFiscalProvider,
 }

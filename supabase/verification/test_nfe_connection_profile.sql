@@ -1,5 +1,6 @@
--- Transactional smoke test for migration 202612180015_nfe_connection_profile.
--- Run after migrations 007, 014, and 015. All changes are rolled back.
+-- Transactional smoke test for the secret-free NF-e profile RPC.
+-- Run after the fiscal migrations and 202612200007_a1_local_only_rpc.sql.
+-- All data changes are rolled back.
 begin;
 
 do $$
@@ -22,10 +23,22 @@ declare
 begin
   if not has_function_privilege(
     'authenticated',
-    'public.save_nfe_connection_profile(text,integer,integer,text,text,text)',
+    'public.save_nfe_connection_profile(text,integer,integer,text,text)',
     'EXECUTE'
   ) then
     raise exception 'Authenticated role cannot execute the NF-e profile RPC';
+  end if;
+  if to_regprocedure(
+    'public.save_nfe_connection_profile(text,integer,integer,text,text,text)'
+  ) is not null then
+    raise exception 'The password-bearing NF-e RPC is still exposed in public';
+  end if;
+  if has_function_privilege(
+    'authenticated',
+    'zenira_private.save_nfe_connection_profile_vault_legacy(text,integer,integer,text,text,text)',
+    'EXECUTE'
+  ) then
+    raise exception 'Authenticated role can execute the private legacy NF-e RPC';
   end if;
 
   select store_id, user_id
@@ -54,7 +67,7 @@ begin
       csc = excluded.csc;
 
   perform set_config('request.jwt.claim.sub', v_owner_id::text, true);
-  perform public.save_nfe_connection_profile('3', 7, 42, 'MA', '2100055', null);
+  perform public.save_nfe_connection_profile('3', 7, 42, 'MA', '2100055');
 
   select nfe_enabled, nfe_authorization_mode, nfe_crt, nfe_series,
          nfe_next_number, uf, ibge_municipality_code, nfce_enabled,
@@ -83,7 +96,7 @@ begin
 
   v_rejected := false;
   begin
-    perform public.save_nfe_connection_profile('4', 7, 42, 'MA', '2100055', null);
+    perform public.save_nfe_connection_profile('4', 7, 42, 'MA', '2100055');
   exception when others then
     if position('CRT NF-e invalido' in sqlerrm) = 0 then
       raise;
@@ -96,7 +109,7 @@ begin
 
   v_rejected := false;
   begin
-    perform public.save_nfe_connection_profile('3', 7, 42, 'SP', '3550308', null);
+    perform public.save_nfe_connection_profile('3', 7, 42, 'SP', '3550308');
   exception when others then
     if position('somente o Maranhao' in sqlerrm) = 0 then
       raise;
@@ -115,7 +128,7 @@ begin
     perform set_config('request.jwt.claim.sub', v_manager_id::text, true);
     v_rejected := false;
     begin
-      perform public.save_nfe_connection_profile('3', 7, 42, 'MA', '2100055', null);
+      perform public.save_nfe_connection_profile('3', 7, 42, 'MA', '2100055');
     exception when others then
       if position('Apenas o proprietario' in sqlerrm) = 0 then
         raise;
