@@ -1,0 +1,22 @@
+# Checklist de Implantação — Não concluído
+
+- [ ] Projeto Supabase correto confirmado pela empresa.
+- [ ] Backup e restauração testados.
+- [ ] Histórico de migrations remoto comparado.
+- [ ] PGRST205 resolvido e validado.
+- [ ] RLS/policies/grants validados.
+- [ ] PDV ponta a ponta validado em ambiente seguro.
+- [ ] Caixa/pagamentos/idempotência validados.
+- [ ] Estoque/financeiro conciliados.
+- [ ] A1 real importado e testado no Windows.
+- [ ] safeStorage/DPAPI persistiu após reinício.
+- [ ] mTLS/SEFAZ testado.
+- [ ] Credenciamento confirmado externamente.
+- [ ] Dados fiscais confirmados pelo contador.
+- [ ] Produtos tributários confirmados.
+- [ ] Impressora testada fisicamente.
+- [ ] Leitor testado.
+- [ ] Instalador atualizado instalado em Windows real.
+- [ ] Hash registrado e conferido.
+- [ ] Assinatura Authenticode registrada, se aplicável.
+- [ ] Produção permanece bloqueada até autorização expressa.

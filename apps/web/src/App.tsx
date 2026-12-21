@@ -10,6 +10,12 @@ import {
 import type { Session, User } from '@supabase/supabase-js'
 import { supabase } from './lib/supabase'
 import { formatReceiptMoney, parseReceiptMoney, wrapReceiptLine } from './receipt-format'
+import {
+  calculateChange,
+  calculateInstallmentsTotal,
+  calculatePdvTotals,
+  roundMoney,
+} from './pdv-calculations'
 import './App.css'
 
 type Page =
@@ -1655,10 +1661,6 @@ type PurchaseRow = {
   suppliers: { name: string } | null
 }
 
-function roundMoney(value: number) {
-  return Math.round((value + Number.EPSILON) * 100) / 100
-}
-
 function formatBrl(value: number) {
   return value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })
 }
@@ -2394,12 +2396,9 @@ function PDV({ onOpenCashRegister }: { onOpenCashRegister: () => void }) {
     product.name.toLowerCase().includes(query.toLowerCase()) ||
     (product.barcode || '').includes(query)
   ), [products, query])
-  const subtotal = roundMoney(cart.reduce((sum, item) =>
-    sum + roundMoney(Number(item.sale_price) * item.quantity), 0))
-  const total = Math.max(roundMoney(subtotal - Number(discount || 0)), 0)
-  const change = payment === 'cash' ? Math.max(Number(received || 0) - total, 0) : 0
-  const creditInstallmentsTotal = roundMoney(creditInstallments.reduce((sum, installment) =>
-    sum + Number(installment.amount || 0), 0))
+  const { subtotal, total } = calculatePdvTotals(cart, discount)
+  const change = payment === 'cash' ? calculateChange(received, total) : 0
+  const creditInstallmentsTotal = calculateInstallmentsTotal(creditInstallments)
 
   function addProduct(product: Product) {
     if (product.is_weighed) {
