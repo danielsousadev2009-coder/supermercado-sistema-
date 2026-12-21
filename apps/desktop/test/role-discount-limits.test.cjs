@@ -18,7 +18,9 @@ test('database role discount limits are constrained per store and role', () => {
   assert.match(migration, /check \(role in \('owner', 'manager', 'operator'\)\)/)
   assert.match(migration, /check \(max_discount_percent between 0 and 100\)/)
   assert.match(migration, /sales_role_discount_limit/)
-  assert.match(migration, /operator', 5::numeric/)
+  assert.match(migration, /owner', 10::numeric/)
+  assert.match(migration, /manager', 10::numeric/)
+  assert.match(migration, /operator', 0::numeric/)
 })
 
 test('database sale trigger rejects operator discount above limit', () => {
@@ -30,7 +32,7 @@ test('database sale trigger rejects operator discount above limit', () => {
 
 test('isolated smoke test checks rejected and accepted operator discounts', () => {
   assert.match(smoke, /DISCOUNT-LIMIT-TEST/)
-  assert.match(smoke, /100, 6, 94/)
-  assert.match(smoke, /100, 5, 95/)
+  assert.match(smoke, /100, 1, 99/)
+  assert.match(smoke, /100, 0, 100/)
   assert.match(smoke, /rollback/)
 })

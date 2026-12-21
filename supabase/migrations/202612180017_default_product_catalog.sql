@@ -1,1 +1,4 @@
-de
+-- Default product catalog migration intentionally contains no catalog DML.
+-- The original catalog contents are not available in this repository/history.
+-- Do not invent product names, barcodes, prices, stock or fiscal data.
+-- This file is a valid no-op so new databases can install migrations safely.

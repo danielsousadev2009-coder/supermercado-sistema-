@@ -14,9 +14,9 @@ select s.id, limits.role, limits.max_discount_percent
 from public.stores s
 cross join (
   values
-    ('owner', 100::numeric),
-    ('manager', 100::numeric),
-    ('operator', 5::numeric)
+    ('owner', 10::numeric),
+    ('manager', 10::numeric),
+    ('operator', 0::numeric)
 ) as limits(role, max_discount_percent)
 on conflict (store_id, role) do nothing;
 
@@ -95,8 +95,8 @@ begin
 
   if v_limit is null then
     v_limit := case v_role
-      when 'operator' then 5
-      else 100
+      when 'operator' then 0
+      else 10
     end;
   end if;
 

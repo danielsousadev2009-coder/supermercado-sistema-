@@ -27,7 +27,7 @@ begin
 
   begin
     insert into public.sales(store_id, user_id, number, subtotal, discount, total)
-    values (v_store_id, v_operator_id, 'DISCOUNT-LIMIT-TEST', 100, 6, 94);
+    values (v_store_id, v_operator_id, 'DISCOUNT-LIMIT-TEST', 100, 1, 99);
     raise exception 'Operator discount above the limit was unexpectedly accepted';
   exception
     when others then
@@ -42,7 +42,7 @@ begin
   end if;
 
   insert into public.sales(store_id, user_id, number, subtotal, discount, total)
-  values (v_store_id, v_operator_id, 'DISCOUNT-LIMIT-TEST', 100, 5, 95);
+  values (v_store_id, v_operator_id, 'DISCOUNT-LIMIT-TEST', 100, 0, 100);
 
   raise notice 'Role discount limit smoke test passed.';
 end;

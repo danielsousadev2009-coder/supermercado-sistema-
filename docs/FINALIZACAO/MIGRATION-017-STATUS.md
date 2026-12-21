@@ -2,8 +2,9 @@
 
 ## Arquivo atual
 
-`supabase/migrations/202612180017_default_product_catalog.sql` contém
-exatamente `de` (2 bytes incluindo quebra de linha).
+`supabase/migrations/202612180017_default_product_catalog.sql` continha
+apenas `de`. Foi substituído por um comentário SQL válido e no-op; nenhum
+catálogo foi inventado.
 
 ## Conteúdo original
 
