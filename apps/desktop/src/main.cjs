@@ -74,6 +74,56 @@ function localNfeCertificatePath() {
   return path.join(app.getPath('userData'), 'fiscal', 'nfe-a1.enc')
 }
 
+function localNfceCscPath() {
+  return path.join(app.getPath('userData'), 'fiscal', 'nfce-csc.enc')
+}
+
+async function loadLocalNfceCsc() {
+  ensureSecureCertificateStorage()
+  let encrypted
+  try {
+    encrypted = await fs.promises.readFile(localNfceCscPath())
+  } catch (error) {
+    if (error.code === 'ENOENT') return null
+    throw error
+  }
+  try {
+    const parsed = JSON.parse(safeStorage.decryptString(encrypted))
+    if (parsed.version !== 1 || typeof parsed.cscId !== 'string' ||
+        typeof parsed.csc !== 'string') {
+      throw new Error('invalid')
+    }
+    return parsed
+  } catch {
+    throw new Error('O CSC local não pôde ser descriptografado pelo armazenamento seguro do sistema.')
+  }
+}
+
+async function saveLocalNfceCsc({ cscId, csc }) {
+  ensureSecureCertificateStorage()
+  if (!/^\d+$/.test(String(cscId || '').trim())) {
+    throw new Error('Informe o identificador CSC numérico.')
+  }
+  if (typeof csc !== 'string' || csc.trim().length < 8) {
+    throw new Error('Informe o código CSC válido.')
+  }
+  const target = localNfceCscPath()
+  await fs.promises.mkdir(path.dirname(target), { recursive: true, mode: 0o700 })
+  const temporary = `${target}.${crypto.randomBytes(8).toString('hex')}.tmp`
+  const encrypted = safeStorage.encryptString(JSON.stringify({
+    version: 1,
+    cscId: String(cscId).trim(),
+    csc: csc.trim(),
+  }))
+  try {
+    await fs.promises.writeFile(temporary, encrypted, { mode: 0o600, flag: 'wx' })
+    await fs.promises.rename(temporary, target)
+  } finally {
+    await fs.promises.rm(temporary, { force: true })
+  }
+  return { cscId: String(cscId).trim() }
+}
+
 function ensureSecureCertificateStorage() {
   if (!safeStorage.isEncryptionAvailable()) {
     throw new Error('O armazenamento criptografado do sistema não está disponível neste computador.')
@@ -1694,11 +1744,54 @@ function startBridge(portIndex = 0) {
         })
       }
     }
+    if (request.method === 'GET' && url.pathname === '/fiscal/nfce/csc/status') {
+      try {
+        const csc = await loadLocalNfceCsc()
+        return sendJson(response, 200, {
+          configured: Boolean(csc),
+          cscId: csc?.cscId || null,
+        })
+      } catch (error) {
+        return sendJson(response, 500, {
+          configured: false,
+          error: error instanceof Error ? error.message : 'Falha ao consultar o CSC local.',
+        })
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/fiscal/nfce/csc/configure') {
+      try {
+        const body = await readJson(request)
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return sendJson(response, 400, { success: false, error: 'Dados do CSC inválidos.' })
+        }
+        const result = await saveLocalNfceCsc({
+          cscId: body.cscId,
+          csc: body.csc,
+        })
+        return sendJson(response, 200, { success: true, configured: true, ...result })
+      } catch (error) {
+        return sendJson(response, 400, {
+          success: false,
+          error: error instanceof Error ? error.message : 'Não foi possível salvar o CSC localmente.',
+        })
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/fiscal/nfce/csc/clear') {
+      try {
+        await fs.promises.rm(localNfceCscPath(), { force: true })
+        return sendJson(response, 200, { success: true, configured: false })
+      } catch (error) {
+        return sendJson(response, 500, {
+          success: false,
+          error: error instanceof Error ? error.message : 'Não foi possível remover o CSC local.',
+        })
+      }
+    }
     if (url.pathname.startsWith('/fiscal/nfce/')) {
       return sendJson(response, 410, {
         success: false,
         status: 'unsupported_model',
-        error: 'Este aplicativo atende somente NF-e modelo 55. NFC-e modelo 65 está desativada.',
+        error: 'CSC preparado localmente, mas emissão NFC-e modelo 65 ainda não está habilitada.',
       })
     }
     return sendJson(response, 404, { error: 'Endpoint não encontrado' })

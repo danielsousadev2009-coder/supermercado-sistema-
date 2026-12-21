@@ -157,7 +157,6 @@ function findDesktopBridge(): Promise<string> {
 
 const settingsSubPages = new Set<Page>([
   'Equipamentos',
-  'Perfil Tributário',
   'Integração Fiscal',
   'Diagnóstico',
   'Conexão e Banco de Dados',
@@ -170,11 +169,11 @@ const navItems: { label: Page; display?: string; icon: typeof Home; dividerBefor
   { label: 'Controle de Caixa', display: 'Caixa', icon: Wallet },
   { label: 'Produtos', icon: Package },
   { label: 'Estoque', icon: Warehouse },
-  { label: 'Compras', icon: Receipt, dividerBefore: true },
-  { label: 'Fornecedores', icon: Building2 },
-  { label: 'Financeiro', icon: Wallet },
   { label: 'Relatórios', icon: BarChart3 },
-  { label: 'Configurações', icon: Settings, dividerBefore: true },
+  { label: 'Equipamentos', icon: Printer },
+  { label: 'Integração Fiscal', icon: CreditCard },
+  { label: 'Diagnóstico', icon: ShieldCheck },
+  { label: 'Conexão e Banco de Dados', icon: Database },
 ]
 
 
@@ -597,6 +596,7 @@ function Logo() {
 
 function Sidebar({ page, setPage, user }: { page: Page; setPage: (page: Page) => void; user: User }) {
   const [roleLabel, setRoleLabel] = useState('Verificando perfil...')
+  const [role, setRole] = useState<string | null>(null)
 
   useEffect(() => {
     let active = true
@@ -618,8 +618,10 @@ function Sidebar({ page, setPage, user }: { page: Page; setPage: (page: Page) =>
       if (!active) return
       if (error || !data?.role) {
         setRoleLabel('Perfil não verificado')
+        setRole(null)
         return
       }
+      setRole(data.role)
       const labels: Record<string, string> = {
         owner: 'Proprietário',
         manager: 'Gerente',
@@ -639,7 +641,10 @@ function Sidebar({ page, setPage, user }: { page: Page; setPage: (page: Page) =>
     <aside className="sidebar">
       <Logo />
       <nav>
-        {navItems.map(({ label, display, icon: Icon, dividerBefore }) => {
+        {(role === 'operator'
+          ? navItems.filter(({ label }) => ['Vendas', 'Controle de Caixa', 'Produtos', 'Estoque', 'Equipamentos'].includes(label))
+          : navItems
+        ).map(({ label, display, icon: Icon, dividerBefore }) => {
           const isActive = page === label || (label === 'Configurações' && settingsSubPages.has(page))
           return (
             <div key={label}>
@@ -2707,6 +2712,8 @@ function PDV({ onOpenCashRegister, onOpenNfeForSale }: {
       ...(storeAddress ? wrapReceiptLine(storeAddress.toUpperCase()).map(center) : []),
       separator,
       center('COMPROVANTE NÃO FISCAL'),
+      center('SEM VALOR FISCAL'),
+      center('NÃO É DANFE, NFC-e, SAT OU CUPOM FISCAL'),
       separator,
       center(`VENDA ${saleNumber}`),
       center(new Date().toLocaleString('pt-BR')),
@@ -2926,7 +2933,7 @@ function PDV({ onOpenCashRegister, onOpenNfeForSale }: {
       </div>
       {message && <div className="auth-message">{message}</div>}
       {pendingSaleRequest && <button className="secondary-button" disabled={processing || resolvingSaleRequest} onClick={() => void resolvePendingSaleRequest()}>{resolvingSaleRequest ? 'Consultando tentativa...' : 'Consultar resultado da tentativa pendente'}</button>}
-      <button className="checkout-button" disabled={processing || resolvingSaleRequest || (pendingSaleRequest && !pendingRequestRetryable) || cart.length === 0 || cashSessionStatus !== 'open'} onClick={()=>void finalize()}>{processing ? 'Finalizando...' : 'Finalizar venda'}</button>{lastSaleId && <button className="receipt-button" onClick={printReceipt}><Printer size={14}/> Comprovante</button>}{lastSaleId && <button className="receipt-button" type="button" onClick={openNfeForSale}>Preparar NF-e 55 em homologação</button>}</section>
+      <button className="checkout-button" disabled={processing || resolvingSaleRequest || (pendingSaleRequest && !pendingRequestRetryable) || cart.length === 0 || cashSessionStatus !== 'open'} onClick={()=>void finalize()}>{processing ? 'Finalizando...' : 'Finalizar venda'}</button>{lastSaleId && <button className="receipt-button" onClick={printReceipt}><Printer size={14}/> Imprimir comprovante</button>}{lastSaleId && <button className="receipt-button" type="button" onClick={openNfeForSale}>Preparar NF-e 55 em homologação</button>}</section>
     </div>
     <div className="pdv-function-bar" aria-label="Atalhos do PDV">
       <button title="F2 — Seleciona a quantidade do primeiro item" onClick={()=>{firstQuantityRef.current?.focus();firstQuantityRef.current?.select()}}><b>F2</b><span>Alterar quantidade</span></button>
@@ -2960,6 +2967,11 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
   } | null>(null)
   const [nfeEnabled, setNfeEnabled] = useState(false)
   const [nfeAuthorizationMode, setNfeAuthorizationMode] = useState('blocked')
+  const [nfceCscId, setNfceCscId] = useState('')
+  const [nfceCsc, setNfceCsc] = useState('')
+  const [nfceCscConfigured, setNfceCscConfigured] = useState(false)
+  const [nfceCscStatusCscId, setNfceCscStatusCscId] = useState('')
+  const [nfceCscMessage, setNfceCscMessage] = useState('')
   const [bridgeFiscalStatus, setBridgeFiscalStatus] = useState<Record<string, unknown> | null>(null)
   const [bridgeOnline, setBridgeOnline] = useState(false)
   const [bridgeError, setBridgeError] = useState('')
@@ -4001,6 +4013,58 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
     }
   }
 
+  async function loadNfceCscStatus() {
+    setNfceCscMessage('')
+    try {
+      const response = await bridgeFetch('/fiscal/nfce/csc/status')
+      const result = await response.json() as { configured?: boolean; cscId?: string; error?: string }
+      if (!response.ok) throw new Error(result.error || 'Não foi possível consultar o CSC local.')
+      setNfceCscConfigured(Boolean(result.configured))
+      setNfceCscStatusCscId(result.cscId || '')
+    } catch (error) {
+      setNfceCscConfigured(false)
+      setNfceCscStatusCscId('')
+      setNfceCscMessage(error instanceof Error ? error.message : 'Não foi possível consultar o CSC local.')
+    }
+  }
+
+  async function saveNfceCsc() {
+    if (!/^\d+$/.test(nfceCscId.trim()) || nfceCsc.trim().length < 8) {
+      setNfceCscMessage('Informe o identificador CSC numérico e o código CSC.')
+      return
+    }
+    try {
+      const response = await bridgeFetch('/fiscal/nfce/csc/configure', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cscId: nfceCscId.trim(), csc: nfceCsc }),
+      })
+      const result = await response.json() as { success?: boolean; cscId?: string; error?: string }
+      if (!response.ok || !result.success) throw new Error(result.error || 'Não foi possível salvar o CSC local.')
+      setNfceCscConfigured(true)
+      setNfceCscStatusCscId(result.cscId || nfceCscId.trim())
+      setNfceCsc('')
+      setNfceCscMessage('CSC salvo criptografado neste computador. Ainda não habilita emissão NFC-e.')
+    } catch (error) {
+      setNfceCscMessage(error instanceof Error ? error.message : 'Não foi possível salvar o CSC local.')
+    }
+  }
+
+  async function clearNfceCsc() {
+    try {
+      const response = await bridgeFetch('/fiscal/nfce/csc/clear', { method: 'POST' })
+      const result = await response.json() as { success?: boolean; error?: string }
+      if (!response.ok || !result.success) throw new Error(result.error || 'Não foi possível remover o CSC local.')
+      setNfceCscConfigured(false)
+      setNfceCscStatusCscId('')
+      setNfceCscId('')
+      setNfceCsc('')
+      setNfceCscMessage('CSC removido deste computador.')
+    } catch (error) {
+      setNfceCscMessage(error instanceof Error ? error.message : 'Não foi possível remover o CSC local.')
+    }
+  }
+
   useEffect(() => {
     if (!supabase) return
     async function load() {
@@ -4097,6 +4161,7 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
       }
       setDocuments((fiscalDocuments || []) as Array<{id:string;document_type:'nfce'|'nfe';number:number;series:number;status:string;environment:string;created_at:string;access_key:string|null;protocol:string|null}>)
       void checkLocalBridge()
+      void loadNfceCscStatus()
       void bridgeFetch('/fiscal/nfe/certificate/status')
         .then(async response => {
           const result = await response.json()
@@ -4399,6 +4464,25 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
           </div>
           <small className="fiscal-shared-hint">O seletor de arquivo e a senha abrem em janela nativa do Electron; o PFX/P12 e a senha não passam pelo frontend remoto nem pelo Supabase. O A1 é criptografado pelo sistema operacional.</small>
         </div>
+        <section className="nfce-csc-section">
+          <h2>NFC-e modelo 65 — preparação do CSC</h2>
+          <p>Esta seção prepara o CSC localmente. Ela não habilita emissão NFC-e nem substitui credenciamento/QR Code/contingência.</p>
+          <div className="form-grid fiscal-grid">
+            <label>CSC ID
+              <input value={nfceCscId} onChange={event => setNfceCscId(event.target.value.replace(/\D/g, ''))} inputMode="numeric" placeholder="ID informado pela SEFAZ" />
+            </label>
+            <label>Código CSC
+              <input type="password" value={nfceCsc} onChange={event => setNfceCsc(event.target.value)} placeholder="Código secreto" autoComplete="off" />
+            </label>
+          </div>
+          <div className="nfe-connection-actions">
+            <button type="button" disabled={!bridgeOnline} onClick={() => void saveNfceCsc()}>Salvar CSC neste computador</button>
+            {nfceCscConfigured && <button type="button" className="secondary-button" onClick={() => void clearNfceCsc()}>Remover CSC deste computador</button>}
+            <button type="button" className="secondary-button" onClick={() => void loadNfceCscStatus()}>Consultar configuração local</button>
+          </div>
+          <small>CSC configurado: {nfceCscConfigured ? `sim (ID ${nfceCscStatusCscId || nfceCscId || 'não informado'})` : 'não'}. O código é criptografado pelo sistema operacional e não é enviado ao Supabase.</small>
+          {nfceCscMessage && <p className="fiscal-warning">{nfceCscMessage}</p>}
+        </section>
         <section className="nfe-connection">
             <h2>NF-e modelo 55 — conexão com a SEFAZ</h2>
             <p>O teste consulta o serviço de status em homologação. Não transmite nem autoriza uma nota. CSC não é necessário.</p>
@@ -6029,7 +6113,9 @@ function InstallationWizard({
 }
 
 function AuthenticatedApp({ user }: { user: User }) {
-  const [page, setPage] = useState<Page>('Dashboard')
+  const [page, setPage] = useState<Page>(() =>
+    localStorage.getItem('zenira-installation-guide-dismissed') === 'true' ? 'Vendas' : 'Implantação'
+  )
   const [importOpen, setImportOpen] = useState(false)
   const [nfeHandoff, setNfeHandoff] = useState<{
     saleId: string
@@ -6039,10 +6125,10 @@ function AuthenticatedApp({ user }: { user: User }) {
     try {
       localStorage.setItem('zenira-installation-guide-dismissed', 'true')
     } catch {
-      setPage('Dashboard')
+      setPage('Vendas')
       return
     }
-    setPage('Dashboard')
+    setPage('Vendas')
   }
   const inSettingsArea = settingsSubPages.has(page)
   let content
