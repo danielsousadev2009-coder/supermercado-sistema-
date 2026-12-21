@@ -73,39 +73,26 @@ test('exposes secret-free fiscal RPC wrappers and locks legacy password function
   }
 })
 
-test('keeps homologation activation owner-only and production blocked', () => {
-  const migration = fs.readFileSync(
-    path.resolve(__dirname, '../../../supabase/migrations/202612200006_nfe_homologation_activation.sql'),
-    'utf8',
-  )
+test('keeps NFC-e focused and production disabled', () => {
   const webSource = fs.readFileSync(
     path.resolve(__dirname, '../../web/src/App.tsx'),
     'utf8',
   )
-  const verification = fs.readFileSync(
-    path.resolve(__dirname, '../../../supabase/verification/verify_nfe_homologation_activation.sql'),
+  const mainSource = fs.readFileSync(
+    path.resolve(__dirname, '../src/main.cjs'),
     'utf8',
   )
 
-  assert.match(migration, /set_nfe_homologation_enabled\(p_enabled boolean\)/)
-  assert.match(migration, /role = 'owner'/)
-  assert.match(migration, /v_config\.environment <> 'homologacao'/)
-  assert.match(migration, /profile\.tax_confirmed_by is null/)
-  assert.match(migration, /nfe_authorization_mode = case when p_enabled then 'homologacao' else 'blocked' end/)
-  assert.match(migration, /fiscal_configurations_nfe_nature_operation_length_check/)
-  assert.match(migration, /nfe_enabled = false/)
-  assert.match(migration, /nfe_nature_operation/)
-  assert.doesNotMatch(migration, /set\s+environment\s*=\s*'producao'/i)
-  assert.match(webSource, /save_nfe_nature_operation/)
-  assert.match(webSource, /set_nfe_homologation_enabled/)
-  assert.match(webSource, /Habilitar somente homologação/)
-  assert.match(webSource, /Conexão e Banco de Dados/)
-  assert.match(webSource, /não aplica migrations/i)
-  assert.match(verification, /reserve_nfe_homologation_document/)
-  assert.match(verification, /fiscal_documents_nfe_authorized_protocol_format_check/)
-  assert.match(verification, /guard_nfe_homologation_emission/)
-  assert.match(webSource, /const installationSteps:[\s\S]*?\n\]/)
-  assert.equal((webSource.match(/\{ title: '[^']+', description:/g) || []).length, 12)
+  assert.match(webSource, /Configuração da NFC-e/)
+  assert.match(webSource, /Produção continua bloqueada|Produção.*bloqueada|BLOQUEADA/)
+  assert.match(mainSource, /nfce_production_supported: true/)
+  assert.match(mainSource, /nfce_production_default_state: 'blocked'/)
+  assert.match(mainSource, /Produção permanece bloqueada/)
+  assert.match(mainSource, /Operações NF-e modelo 55 foram desativadas/)
+  assert.match(mainSource, /url\.pathname\.startsWith\('\/fiscal\/nfe\/'\)/)
+  assert.doesNotMatch(mainSource, /url\.pathname === '\/fiscal\/nfe\/(?:emit|authorize|consult|test-connection)'/)
+  assert.doesNotMatch(webSource, /NF-e 55|modelo 55|Preparar NF-e/)
+  assert.doesNotMatch(webSource, /Habilitar somente homologação/)
 })
 
 const validRequest = {

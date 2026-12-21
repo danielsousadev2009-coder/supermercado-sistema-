@@ -9,3 +9,6 @@ port = 54322
 
 [functions.nfe-authorized-result]
 verify_jwt = true
+
+[functions.nfce-authorized-result]
+verify_jwt = true

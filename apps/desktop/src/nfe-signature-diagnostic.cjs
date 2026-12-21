@@ -511,5 +511,6 @@ module.exports = {
   getNfeSchemaFileNames,
   signNfeXmlDiagnostic,
   testLocalCertificateSignature,
+  validateNfeXmlSchema,
   verifyNfeSignatureDiagnostic,
 }

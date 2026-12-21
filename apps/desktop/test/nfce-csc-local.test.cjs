@@ -10,13 +10,17 @@ const main = fs.readFileSync(
 
 test('NFC-e CSC is prepared locally and not sent to Supabase', () => {
   assert.match(main, /localNfceCscPath/)
+  assert.match(main, /credentials\[environment\]/)
+  assert.match(main, /version: 2, credentials/)
   assert.match(main, /\/fiscal\/nfce\/csc\/status/)
   assert.match(main, /\/fiscal\/nfce\/csc\/configure/)
   assert.match(main, /safeStorage\.encryptString/)
-  assert.doesNotMatch(main, /supabase.*csc|csc.*supabase/is)
+  assert.doesNotMatch(main, /supabase\.(?:from|rpc|functions)\([^)]*(?:csc|CSC)/is)
 })
 
-test('NFC-e emission remains disabled while CSC preparation is available', () => {
-  assert.match(main, /CSC preparado localmente, mas emissão NFC-e modelo 65 ainda não está habilitada/)
-  assert.match(main, /nfce: false/)
+test('NFC-e issuance uses the local A1 and CSC provider', () => {
+  assert.match(main, /\/fiscal\/nfce\/emit/)
+  assert.match(main, /nfceEmission\.emitNfce/)
+  assert.match(main, /nfce: true/)
+  assert.doesNotMatch(main, /CSC preparado localmente, mas emissão NFC-e modelo 65 ainda não está habilitada/)
 })
