@@ -879,7 +879,7 @@ function Products({ openImport }: { openImport: () => void }) {
     if (!supabase) return
     const { data, error: requestError } = await supabase
       .from('products')
-      .select('*,categories(name),brands(name),product_nfe_sales_profiles(*)')
+      .select('*,categories!products_category_id_fkey(name),brands!products_brand_id_fkey(name),product_nfe_sales_profiles(*)')
       .order('name')
     if (requestError) setError(requestError.message)
     setProducts((data || []) as Product[])
@@ -2404,7 +2404,7 @@ function PDV({ onOpenCashRegister, onOpenNfeForSale }: {
       setCashSessionStatus(summaryRows.length > 0 ? 'open' : 'closed')
     })
     void Promise.all([
-      supabase.from('products').select('*,categories(name),brands(name),product_nfe_sales_profiles(*)').eq('status', 'active').order('name'),
+      supabase.from('products').select('*,categories!products_category_id_fkey(name),brands!products_brand_id_fkey(name),product_nfe_sales_profiles(*)').eq('status', 'active').order('name'),
       supabase.from('customers').select('id,name,phone').order('name'),
     ]).then(([productResult, customerResult]) => {
       setProducts((productResult.data || []) as Product[])
@@ -2669,7 +2669,7 @@ function PDV({ onOpenCashRegister, onOpenNfeForSale }: {
         void supabase.from('customers').select('id,name,phone').order('name')
           .then(({ data: updatedCustomers }) => setCustomers((updatedCustomers || []) as Customer[]))
       }
-      void supabase.from('products').select('*,categories(name),brands(name),product_nfe_sales_profiles(*)').eq('status', 'active').order('name').then(({ data: updated }) => setProducts((updated || []) as Product[]))
+      void supabase.from('products').select('*,categories!products_category_id_fkey(name),brands!products_brand_id_fkey(name),product_nfe_sales_profiles(*)').eq('status', 'active').order('name').then(({ data: updated }) => setProducts((updated || []) as Product[]))
       }
     } catch (finalizeError) {
       setPendingSaleRequest(true)
@@ -4738,7 +4738,7 @@ export function StockPage() {
   const [loading, setLoading] = useState(true)
   async function loadStock() {
     if (!supabase) return
-    const { data } = await supabase.from('products').select('*,categories(name)').order('name')
+    const { data } = await supabase.from('products').select('*,categories!products_category_id_fkey(name)').order('name')
     setProducts((data || []) as Product[])
     setLoading(false)
   }
