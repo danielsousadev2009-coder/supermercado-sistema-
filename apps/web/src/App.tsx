@@ -155,23 +155,26 @@ function findDesktopBridge(): Promise<string> {
   return desktopBridgeDiscovery
 }
 
-const navItems: { label: Page; icon: typeof Home }[] = [
-  { label: 'Dashboard', icon: Home },
+const settingsSubPages = new Set<Page>([
+  'Equipamentos',
+  'Perfil Tributário',
+  'Integração Fiscal',
+  'Diagnóstico',
+  'Conexão e Banco de Dados',
+  'Implantação',
+])
+
+const navItems: { label: Page; display?: string; icon: typeof Home; dividerBefore?: boolean }[] = [
+  { label: 'Dashboard', display: 'Início', icon: Home },
+  { label: 'Vendas', icon: CreditCard },
+  { label: 'Controle de Caixa', display: 'Caixa', icon: Wallet },
   { label: 'Produtos', icon: Package },
   { label: 'Estoque', icon: Warehouse },
-  { label: 'Vendas', icon: CreditCard },
-  { label: 'Controle de Caixa', icon: Wallet },
-  { label: 'Compras', icon: Receipt },
+  { label: 'Compras', icon: Receipt, dividerBefore: true },
   { label: 'Fornecedores', icon: Building2 },
   { label: 'Financeiro', icon: Wallet },
   { label: 'Relatórios', icon: BarChart3 },
-  { label: 'Equipamentos', icon: Printer },
-  { label: 'Perfil Tributário', icon: Receipt },
-  { label: 'Configurações', icon: Settings },
-  { label: 'Integração Fiscal', icon: CreditCard },
-  { label: 'Diagnóstico', icon: ShieldCheck },
-  { label: 'Conexão e Banco de Dados', icon: Database },
-  { label: 'Implantação', icon: ClipboardCheck },
+  { label: 'Configurações', icon: Settings, dividerBefore: true },
 ]
 
 
@@ -636,11 +639,17 @@ function Sidebar({ page, setPage, user }: { page: Page; setPage: (page: Page) =>
     <aside className="sidebar">
       <Logo />
       <nav>
-        {navItems.map(({ label, icon: Icon }) => (
-          <button key={label} className={page === label ? 'active' : ''} onClick={() => setPage(label)}>
-            <Icon size={15} /> <span>{label}</span>
-          </button>
-        ))}
+        {navItems.map(({ label, display, icon: Icon, dividerBefore }) => {
+          const isActive = page === label || (label === 'Configurações' && settingsSubPages.has(page))
+          return (
+            <div key={label}>
+              {dividerBefore && <div className="nav-divider" aria-hidden="true" />}
+              <button className={isActive ? 'active' : ''} onClick={() => setPage(label)}>
+                <Icon size={15} /> <span>{display || label}</span>
+              </button>
+            </div>
+          )
+        })}
       </nav>
       <button className="profile" type="button" onClick={() => void signOut()} title="Sair do sistema">
         <div className="avatar">{(user.email || 'U').slice(0, 2).toUpperCase()}</div>
@@ -4710,20 +4719,74 @@ export function ReportsPage() {
 }
 
 function Placeholder({ setPage }: { setPage: (page: Page) => void }) {
+  const storeItems: { page: Page; title: string; description: string; icon: typeof Settings; action: string }[] = [
+    {
+      page: 'Integração Fiscal',
+      title: 'Empresa e NF-e',
+      description: 'Razão social, CNPJ, certificado A1 e emissão em homologação.',
+      icon: CreditCard,
+      action: 'Abrir',
+    },
+    {
+      page: 'Perfil Tributário',
+      title: 'Impostos dos produtos',
+      description: 'Revise NCM, CFOP, ICMS, PIS e COFINS dos itens.',
+      icon: Receipt,
+      action: 'Abrir',
+    },
+    {
+      page: 'Equipamentos',
+      title: 'Equipamentos',
+      description: 'Impressora térmica, leitor de código de barras e balança.',
+      icon: Printer,
+      action: 'Abrir',
+    },
+  ]
+  const technicalItems: { page: Page; title: string; description: string; icon: typeof Settings; action: string }[] = [
+    {
+      page: 'Diagnóstico',
+      title: 'Diagnóstico do sistema',
+      description: 'Verificações técnicas, certificado e histórico local.',
+      icon: ShieldCheck,
+      action: 'Abrir',
+    },
+    {
+      page: 'Conexão e Banco de Dados',
+      title: 'Conexão e banco',
+      description: 'Status da conexão com o Supabase e estrutura de tabelas.',
+      icon: Database,
+      action: 'Abrir',
+    },
+    {
+      page: 'Implantação',
+      title: 'Guia de instalação',
+      description: 'Passo a passo inicial para colocar a loja em uso.',
+      icon: ClipboardCheck,
+      action: 'Abrir',
+    },
+  ]
   return (
     <>
-      <div className="title-row"><div><span className="title-icon"><Settings size={21}/></span><div><h1>Configurações</h1><p>Configurações gerais da loja</p></div></div></div>
+      <div className="title-row"><div><span className="title-icon"><Settings size={21}/></span><div><h1>Configurações</h1><p>Ajustes da loja e ferramentas técnicas</p></div></div></div>
+      <h2 className="settings-section-title">Loja e fiscal</h2>
       <div className="settings-grid">
-        <section className="panel settings-card">
-          <span className="settings-icon"><Settings size={22}/></span>
-          <div><h2>Dados da empresa</h2><p>Razão social, CNPJ, endereço e regime tributário.</p></div>
-          <button onClick={() => setPage('Integração Fiscal')}>Configurar</button>
-        </section>
-        <section className="panel settings-card">
-          <span className="settings-icon"><CreditCard size={22}/></span>
-          <div><h2>Integração Fiscal</h2><p>CNPJ, certificado A1 e ambiente fiscal.</p></div>
-          <button onClick={() => setPage('Integração Fiscal')}>Configurar</button>
-        </section>
+        {storeItems.map(({ page, title, description, icon: Icon, action }) => (
+          <section className="panel settings-card" key={page}>
+            <span className="settings-icon"><Icon size={22}/></span>
+            <div><h2>{title}</h2><p>{description}</p></div>
+            <button onClick={() => setPage(page)}>{action}</button>
+          </section>
+        ))}
+      </div>
+      <h2 className="settings-section-title">Suporte técnico</h2>
+      <div className="settings-grid">
+        {technicalItems.map(({ page, title, description, icon: Icon, action }) => (
+          <section className="panel settings-card" key={page}>
+            <span className="settings-icon"><Icon size={22}/></span>
+            <div><h2>{title}</h2><p>{description}</p></div>
+            <button onClick={() => setPage(page)}>{action}</button>
+          </section>
+        ))}
       </div>
     </>
   )
@@ -5966,9 +6029,7 @@ function InstallationWizard({
 }
 
 function AuthenticatedApp({ user }: { user: User }) {
-  const [page, setPage] = useState<Page>(() =>
-    localStorage.getItem('zenira-installation-guide-dismissed') === 'true' ? 'Dashboard' : 'Implantação'
-  )
+  const [page, setPage] = useState<Page>('Dashboard')
   const [importOpen, setImportOpen] = useState(false)
   const [nfeHandoff, setNfeHandoff] = useState<{
     saleId: string
@@ -5983,6 +6044,7 @@ function AuthenticatedApp({ user }: { user: User }) {
     }
     setPage('Dashboard')
   }
+  const inSettingsArea = settingsSubPages.has(page)
   let content
   if (page === 'Dashboard') content = <Dashboard onOpenDiagnostics={() => setPage('Diagnóstico')} onOpenSales={() => setPage('Relatórios')}/>
   else if (page === 'Produtos') content = <Products openImport={()=>setImportOpen(true)}/>
@@ -6010,7 +6072,24 @@ function AuthenticatedApp({ user }: { user: User }) {
   else if (page === 'Diagnóstico') content = <DiagnosticCenter onOpenTaxReview={() => setPage('Perfil Tributário')} onOpenFiscal={() => setPage('Integração Fiscal')}/>
   else if (page === 'Conexão e Banco de Dados') content = <SupabaseConnectionPage onOpenDiagnostics={() => setPage('Diagnóstico')} onOpenFiscal={() => setPage('Integração Fiscal')}/>
   else if (page === 'Implantação') content = <InstallationWizard onOpenPage={setPage} onClose={closeInstallationGuide}/>
-  return <div className="app"><Sidebar page={page} setPage={setPage} user={user}/><main><div className="content">{content}</div></main>{importOpen && <ImportModal close={()=>setImportOpen(false)}/>}</div>
+  return (
+    <div className="app">
+      <Sidebar page={page} setPage={setPage} user={user}/>
+      <main>
+        <div className="content">
+          {inSettingsArea && (
+            <div className="settings-back-bar">
+              <button type="button" className="settings-back-button" onClick={() => setPage('Configurações')}>
+                ← Voltar para Configurações
+              </button>
+            </div>
+          )}
+          {content}
+        </div>
+      </main>
+      {importOpen && <ImportModal close={()=>setImportOpen(false)}/>}
+    </div>
+  )
 }
 
 export default function App() {
