@@ -66,3 +66,32 @@ main { margin-left:125px; width:calc(100% - 125px); min-height:100vh }.online{he
 @media(max-width:600px){.diagnostic-actions{align-items:flex-end;flex-direction:column}.diagnostic-actions .auth-submit{width:auto}.diagnostic-summary{grid-template-columns:1fr;gap:9px}.diagnostic-history-row{grid-template-columns:1fr;gap:3px}.diagnostic-check{grid-template-columns:20px minmax(0,1fr)}.diagnostic-check>.diagnostic-status{grid-column:2;justify-self:start}.diagnostic-check-title{align-items:flex-start;flex-direction:column;gap:3px}}
 .supabase-connection-page{max-width:1180px}.supabase-connection-page>.title-row>.auth-submit{width:auto;height:32px;margin:0;padding:0 11px;display:flex;align-items:center;justify-content:center;gap:6px;font-size:9px}.supabase-connection-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:10px 0 12px;padding:13px}.supabase-connection-summary>div{display:flex;flex-direction:column;align-items:flex-start;gap:5px}.supabase-connection-summary strong{font-size:9px;color:#526159}.supabase-connection-checks{padding:12px}.supabase-connection-checks .diagnostic-group-heading h2{font-size:11px}.supabase-connection-checks .diagnostic-group-heading .diagnostic-muted{font-size:8px}.supabase-connection-actions{margin-top:10px;display:flex;gap:8px}.supabase-connection-actions button{height:30px}
 @media(max-width:600px){.supabase-connection-summary{grid-template-columns:1fr;gap:9px}.supabase-connection-page>.title-row{height:auto;min-height:55px;gap:8px;align-items:flex-start;flex-direction:column}.supabase-connection-actions{align-items:flex-start;flex-direction:column}}
+.nfe-pdv-recipient {
+  border-top: 1px solid #e5e7eb;
+  margin-top: 12px;
+  padding-top: 12px;
+}
+
+.nfe-pdv-recipient-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.nfe-pdv-recipient-fields label {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.nfe-pdv-recipient-fields input,
+.nfe-pdv-recipient-fields select {
+  min-width: 0;
+}
+
+@media (max-width: 900px) {
+  .nfe-pdv-recipient-fields {
+    grid-template-columns: 1fr;
+  }
+}

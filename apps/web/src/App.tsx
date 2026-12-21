@@ -2313,10 +2313,25 @@ function CashRegisterPage() {
 type CartItem = Product & { quantity: number }
 type Customer = { id: string; name: string; phone: string | null }
 type CreditInstallmentInput = { dueDate: string; amount: string }
+type NfeRecipientHandoff = {
+  document: string
+  name: string
+  indicatorIe: string
+  street: string
+  number: string
+  neighborhood: string
+  municipalityCode: string
+  city: string
+  uf: string
+  postalCode: string
+}
 
 const pendingSaleRequestStorageKey = 'zenira.pending-sale-request.v1'
 
-function PDV({ onOpenCashRegister }: { onOpenCashRegister: () => void }) {
+function PDV({ onOpenCashRegister, onOpenNfeForSale }: {
+  onOpenCashRegister: () => void
+  onOpenNfeForSale: (saleId: string, recipient: NfeRecipientHandoff) => void
+}) {
   const [query, setQuery] = useState('')
   const searchRef = useRef<HTMLInputElement>(null)
   const firstQuantityRef = useRef<HTMLInputElement>(null)
@@ -2350,6 +2365,17 @@ function PDV({ onOpenCashRegister }: { onOpenCashRegister: () => void }) {
   const [pendingSaleRequest, setPendingSaleRequest] = useState(Boolean(storedSaleRequestKey))
   const [pendingRequestRetryable, setPendingRequestRetryable] = useState(false)
   const [resolvingSaleRequest, setResolvingSaleRequest] = useState(Boolean(storedSaleRequestKey))
+  const [nfeRecipientEnabled, setNfeRecipientEnabled] = useState(false)
+  const [nfeRecipientDocument, setNfeRecipientDocument] = useState('')
+  const [nfeRecipientName, setNfeRecipientName] = useState('')
+  const [nfeRecipientIndicatorIe, setNfeRecipientIndicatorIe] = useState('')
+  const [nfeRecipientStreet, setNfeRecipientStreet] = useState('')
+  const [nfeRecipientNumber, setNfeRecipientNumber] = useState('')
+  const [nfeRecipientNeighborhood, setNfeRecipientNeighborhood] = useState('')
+  const [nfeRecipientMunicipalityCode, setNfeRecipientMunicipalityCode] = useState('')
+  const [nfeRecipientCity, setNfeRecipientCity] = useState('')
+  const [nfeRecipientUf, setNfeRecipientUf] = useState('')
+  const [nfeRecipientPostalCode, setNfeRecipientPostalCode] = useState('')
 
   useEffect(() => {
     if (!supabase) return
@@ -2735,6 +2761,48 @@ function PDV({ onOpenCashRegister }: { onOpenCashRegister: () => void }) {
     win.print()
   }
 
+  function openNfeForSale() {
+    if (!lastSaleId) {
+      setMessage('Finalize uma venda antes de preparar a NF-e.')
+      return
+    }
+    if (!nfeRecipientEnabled) {
+      setMessage('Ative os dados do comprador para preparar a NF-e.')
+      return
+    }
+    const document = onlyDigits(nfeRecipientDocument)
+    const documentValid = document.length === 11
+      ? validCpf(document)
+      : document.length === 14
+        ? validCnpj(document)
+        : false
+    if (!documentValid ||
+        !nfeRecipientName.trim() ||
+        !['1', '2', '9'].includes(nfeRecipientIndicatorIe) ||
+        !nfeRecipientStreet.trim() ||
+        !nfeRecipientNumber.trim() ||
+        !nfeRecipientNeighborhood.trim() ||
+        !/^\d{7}$/.test(nfeRecipientMunicipalityCode) ||
+        !nfeRecipientCity.trim() ||
+        !/^[A-Z]{2}$/.test(nfeRecipientUf) ||
+        !/^\d{8}$/.test(nfeRecipientPostalCode)) {
+      setMessage('Complete CPF/CNPJ válido e endereço completo do destinatário antes de preparar a NF-e.')
+      return
+    }
+    onOpenNfeForSale(lastSaleId, {
+      document,
+      name: nfeRecipientName.trim(),
+      indicatorIe: nfeRecipientIndicatorIe,
+      street: nfeRecipientStreet.trim(),
+      number: nfeRecipientNumber.trim(),
+      neighborhood: nfeRecipientNeighborhood.trim(),
+      municipalityCode: nfeRecipientMunicipalityCode,
+      city: nfeRecipientCity.trim(),
+      uf: nfeRecipientUf,
+      postalCode: nfeRecipientPostalCode,
+    })
+  }
+
   const keyboardActions = useRef({ finalize, printReceipt, lastSaleId })
   useEffect(() => {
     keyboardActions.current = { finalize, printReceipt, lastSaleId }
@@ -2830,9 +2898,26 @@ function PDV({ onOpenCashRegister }: { onOpenCashRegister: () => void }) {
         <small className={creditInstallmentsTotal === total ? 'amount-match' : 'amount-mismatch'}>Parcelado: {formatBrl(creditInstallmentsTotal)} • Total: {formatBrl(total)}</small>
       </div>}
       {payment === 'cash' && <label className="cash-input">Valor recebido<input type="number" min="0" step="0.01" value={received} onChange={e => setReceived(e.target.value)}/><span>Troco: {change.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</span></label>}
+      <div className="nfe-pdv-recipient">
+        <label className="check-label"><input type="checkbox" checked={nfeRecipientEnabled} onChange={event => setNfeRecipientEnabled(event.target.checked)} /> Preparar NF-e para esta venda (homologação)</label>
+        {nfeRecipientEnabled && <div className="nfe-pdv-recipient-fields">
+          <label>CPF/CNPJ destinatário obrigatório<input value={nfeRecipientDocument} onChange={event => setNfeRecipientDocument(onlyDigits(event.target.value))} maxLength={14} /></label>
+          <label>Nome/Razão social obrigatório<input value={nfeRecipientName} onChange={event => setNfeRecipientName(event.target.value)} /></label>
+          <label>Indicador IE obrigatório<select value={nfeRecipientIndicatorIe} onChange={event => setNfeRecipientIndicatorIe(event.target.value)}>
+            <option value="">Selecione</option><option value="1">Contribuinte ICMS</option><option value="2">Contribuinte isento</option><option value="9">Não contribuinte</option>
+          </select></label>
+          <label>Logradouro obrigatório<input value={nfeRecipientStreet} onChange={event => setNfeRecipientStreet(event.target.value)} /></label>
+          <label>Número obrigatório<input value={nfeRecipientNumber} onChange={event => setNfeRecipientNumber(event.target.value)} /></label>
+          <label>Bairro obrigatório<input value={nfeRecipientNeighborhood} onChange={event => setNfeRecipientNeighborhood(event.target.value)} /></label>
+          <label>Código IBGE obrigatório<input value={nfeRecipientMunicipalityCode} onChange={event => setNfeRecipientMunicipalityCode(onlyDigits(event.target.value))} maxLength={7} /></label>
+          <label>Município obrigatório<input value={nfeRecipientCity} onChange={event => setNfeRecipientCity(event.target.value)} /></label>
+          <label>UF obrigatório<input value={nfeRecipientUf} onChange={event => setNfeRecipientUf(event.target.value.toUpperCase())} maxLength={2} /></label>
+          <label>CEP obrigatório<input value={nfeRecipientPostalCode} onChange={event => setNfeRecipientPostalCode(onlyDigits(event.target.value))} maxLength={8} /></label>
+        </div>}
+      </div>
       {message && <div className="auth-message">{message}</div>}
       {pendingSaleRequest && <button className="secondary-button" disabled={processing || resolvingSaleRequest} onClick={() => void resolvePendingSaleRequest()}>{resolvingSaleRequest ? 'Consultando tentativa...' : 'Consultar resultado da tentativa pendente'}</button>}
-      <button className="checkout-button" disabled={processing || resolvingSaleRequest || (pendingSaleRequest && !pendingRequestRetryable) || cart.length === 0 || cashSessionStatus !== 'open'} onClick={()=>void finalize()}>{processing ? 'Finalizando...' : 'Finalizar venda'}</button>{lastSaleId && <button className="receipt-button" onClick={printReceipt}><Printer size={14}/> Comprovante</button>}</section>
+      <button className="checkout-button" disabled={processing || resolvingSaleRequest || (pendingSaleRequest && !pendingRequestRetryable) || cart.length === 0 || cashSessionStatus !== 'open'} onClick={()=>void finalize()}>{processing ? 'Finalizando...' : 'Finalizar venda'}</button>{lastSaleId && <button className="receipt-button" onClick={printReceipt}><Printer size={14}/> Comprovante</button>}{lastSaleId && <button className="receipt-button" type="button" onClick={openNfeForSale}>Preparar NF-e 55 em homologação</button>}</section>
     </div>
     <div className="pdv-function-bar" aria-label="Atalhos do PDV">
       <button title="F2 — Seleciona a quantidade do primeiro item" onClick={()=>{firstQuantityRef.current?.focus();firstQuantityRef.current?.select()}}><b>F2</b><span>Alterar quantidade</span></button>
@@ -2848,7 +2933,11 @@ function PDV({ onOpenCashRegister }: { onOpenCashRegister: () => void }) {
   )
 }
 
-function FiscalPage({ onOpenTaxReview }: { onOpenTaxReview: () => void }) {
+function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
+  onOpenTaxReview: () => void
+  initialSaleId?: string
+  initialRecipient?: Partial<NfeRecipientHandoff>
+}) {
   const [loading, setLoading] = useState(Boolean(supabase))
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState(supabase ? '' : 'Supabase não está configurado.')
@@ -2909,6 +2998,21 @@ function FiscalPage({ onOpenTaxReview }: { onOpenTaxReview: () => void }) {
     uf: '',
     postalCode: '',
   })
+  useEffect(() => {
+    if (initialSaleId) setSelectedTestSaleId(initialSaleId)
+    if (initialRecipient) setRecipient(current => ({
+      document: initialRecipient.document ?? current.document,
+      name: initialRecipient.name ?? current.name,
+      indicatorIe: initialRecipient.indicatorIe ?? current.indicatorIe,
+      street: initialRecipient.street ?? current.street,
+      number: initialRecipient.number ?? current.number,
+      neighborhood: initialRecipient.neighborhood ?? current.neighborhood,
+      municipalityCode: initialRecipient.municipalityCode ?? current.municipalityCode,
+      city: initialRecipient.city ?? current.city,
+      uf: initialRecipient.uf ?? current.uf,
+      postalCode: initialRecipient.postalCode ?? current.postalCode,
+    }))
+  }, [initialSaleId, initialRecipient])
   const [company, setCompany] = useState<{
     trade_name:string
     legal_name:string
@@ -3414,6 +3518,18 @@ function FiscalPage({ onOpenTaxReview }: { onOpenTaxReview: () => void }) {
           fiscalConfiguration.nfe_enabled !== true ||
           fiscalConfiguration.nfe_authorization_mode !== 'homologacao') {
         throw new Error('Emissão bloqueada: habilite explicitamente somente o ambiente de homologação.')
+      }
+
+      const { data: existingNfeDocuments, error: existingNfeError } = await supabase
+        .from('fiscal_documents')
+        .select('id,status')
+        .eq('sale_id', sale.id)
+        .eq('document_type', 'nfe')
+        .in('status', ['pending', 'transmitting', 'authorized', 'contingency'])
+        .limit(1)
+      if (existingNfeError) throw new Error(`Não foi possível verificar duplicidade da venda: ${existingNfeError.message}`)
+      if (existingNfeDocuments && existingNfeDocuments.length > 0) {
+        throw new Error('Esta venda já possui NF-e preparada, pendente ou autorizada. Não é permitido iniciar nova NF-e para ela.')
       }
 
       await runNfeEmissionPreflight(sale, company)
@@ -5854,6 +5970,10 @@ function AuthenticatedApp({ user }: { user: User }) {
     localStorage.getItem('zenira-installation-guide-dismissed') === 'true' ? 'Dashboard' : 'Implantação'
   )
   const [importOpen, setImportOpen] = useState(false)
+  const [nfeHandoff, setNfeHandoff] = useState<{
+    saleId: string
+    recipient: NfeRecipientHandoff
+  } | null>(null)
   function closeInstallationGuide() {
     try {
       localStorage.setItem('zenira-installation-guide-dismissed', 'true')
@@ -5868,7 +5988,13 @@ function AuthenticatedApp({ user }: { user: User }) {
   else if (page === 'Produtos') content = <Products openImport={()=>setImportOpen(true)}/>
   else if (page === 'Estoque') content = <StockPage/>
   else if (page === 'Perfil Tributário') content = <ProductNfeProfilesPage onOpenIssuerSettings={() => setPage('Integração Fiscal')}/>
-  else if (page === 'Vendas') content = <PDV onOpenCashRegister={() => setPage('Controle de Caixa')}/>
+  else if (page === 'Vendas') content = <PDV
+    onOpenCashRegister={() => setPage('Controle de Caixa')}
+    onOpenNfeForSale={(saleId, recipient) => {
+      setNfeHandoff({ saleId, recipient })
+      setPage('Integração Fiscal')
+    }}
+  />
   else if (page === 'Controle de Caixa') content = <CashRegisterPage/>
   else if (page === 'Compras') content = <PurchasesPage/>
   else if (page === 'Fornecedores') content = <SuppliersPage/>
@@ -5876,7 +6002,11 @@ function AuthenticatedApp({ user }: { user: User }) {
   else if (page === 'Relatórios') content = <ReportsPage/>
   else if (page === 'Equipamentos') content = <Equipment/>
   else if (page === 'Configurações') content = <Placeholder setPage={setPage}/>
-  else if (page === 'Integração Fiscal') content = <FiscalPage onOpenTaxReview={() => setPage('Perfil Tributário')}/>
+  else if (page === 'Integração Fiscal') content = <FiscalPage
+    onOpenTaxReview={() => setPage('Perfil Tributário')}
+    initialSaleId={nfeHandoff?.saleId || ''}
+    initialRecipient={nfeHandoff?.recipient}
+  />
   else if (page === 'Diagnóstico') content = <DiagnosticCenter onOpenTaxReview={() => setPage('Perfil Tributário')} onOpenFiscal={() => setPage('Integração Fiscal')}/>
   else if (page === 'Conexão e Banco de Dados') content = <SupabaseConnectionPage onOpenDiagnostics={() => setPage('Diagnóstico')} onOpenFiscal={() => setPage('Integração Fiscal')}/>
   else if (page === 'Implantação') content = <InstallationWizard onOpenPage={setPage} onClose={closeInstallationGuide}/>
