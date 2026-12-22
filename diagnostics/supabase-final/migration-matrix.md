@@ -1,9 +1,12 @@
 # Matriz das migrations locais
 
-Estados remotos são deliberadamente preenchidos como **Não verificável** nesta
-máquina. Não aplicamos ou consultamos privilégios administrativos remotos.
+A CLI Supabase 3.7.0 autenticada confirmou que as 32 versões estão sem registro
+no histórico remoto. Isso não prova que os efeitos físicos de cada migration
+estejam ausentes; a comparação completa do catálogo ainda não foi possível.
+Nas linhas marcadas **Não verificável**, o status se refere aos efeitos físicos
+remotos, não ao histórico, que está ausente para todas as versões locais.
 
-| Migration | Estado remoto | Evidência local | Ação necessária |
+| Migration | Efeitos remotos | Evidência local | Ação necessária |
 |---|---|---|---|
 | 202612170001_initial.sql | Não verificável | Schema inicial de lojas, usuários, produtos, vendas e operações | Conferir catálogo e data de aplicação no ambiente autorizado |
 | 202612170002_auth_bootstrap.sql | Não verificável | Bootstrap de membership/autenticação | Conferir roles, usuários e policies |
@@ -34,4 +37,6 @@ máquina. Não aplicamos ou consultamos privilégios administrativos remotos.
 | 202612200004_nfe_reservation_guard.sql | Não verificável | Arquivo local corrigido antes da publicação; usuário executou a versão anterior cujo conteúdo duplicava 003, então o guard remoto não está comprovado | Conferir a definição remota da RPC e aplicar o arquivo corrigido se o guard estiver ausente |
 | 202612200005_nfe_protocol_format_guard.sql | Não verificável | Constraint NOT VALID de protocolo 15 dígitos | Validar registro histórico e aplicar smoke test |
 | 202612200006_nfe_homologation_activation.sql | Não verificável | Ativação apenas de homologação e auditoria | Executar verificador completo; não libera produção |
-| 202612200007_a1_local_only_rpc.sql | Não verificável | Move funções antigas para schema privado e cria wrappers sem senha | Aplicar somente após backup e executar verificadores |
+| 202612200007_a1_local_only_rpc.sql | Não comparados; sem registro no histórico | Move funções antigas para schema privado e cria wrappers sem senha | Conferir definições/grants após backup |
+| 202612200008_role_discount_limits.sql | Não comparados; sem registro no histórico | Limites de desconto por função/loja | Confirmar tabela, policies, grants e trigger |
+| 202612210001_nfce_production_readiness.sql | Parcialmente divergentes; sem registro no histórico | Readiness NFC-e, reserva e gate de produção | Colunas NFC-e ausentes na API; reconciliar catálogo e testar em staging |

@@ -73,7 +73,7 @@ test('exposes secret-free fiscal RPC wrappers and locks legacy password function
   }
 })
 
-test('keeps NFC-e focused and production disabled', () => {
+test('keeps NFC-e as the primary UniNFe flow and production disabled', () => {
   const webSource = fs.readFileSync(
     path.resolve(__dirname, '../../web/src/App.tsx'),
     'utf8',
@@ -88,10 +88,10 @@ test('keeps NFC-e focused and production disabled', () => {
   assert.match(mainSource, /nfce_production_supported: true/)
   assert.match(mainSource, /nfce_production_default_state: 'blocked'/)
   assert.match(mainSource, /Produção permanece bloqueada/)
-  assert.match(mainSource, /Operações NF-e modelo 55 foram desativadas/)
-  assert.match(mainSource, /url\.pathname\.startsWith\('\/fiscal\/nfe\/'\)/)
-  assert.doesNotMatch(mainSource, /url\.pathname === '\/fiscal\/nfe\/(?:emit|authorize|consult|test-connection)'/)
-  assert.doesNotMatch(webSource, /NF-e 55|modelo 55|Preparar NF-e/)
+  assert.match(mainSource, /UniNFe Monitor/)
+  assert.match(mainSource, /\/fiscal\/nfce\/emit/)
+  assert.match(mainSource, /\/fiscal\/nfe\/emit/)
+  assert.match(mainSource, /buildUnsignedNfeXml/)
   assert.doesNotMatch(webSource, /Habilitar somente homologação/)
 })
 

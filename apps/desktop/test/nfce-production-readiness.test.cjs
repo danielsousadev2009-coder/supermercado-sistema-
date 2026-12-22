@@ -41,14 +41,22 @@ test('authorized NFC-e persistence verifies model, environment, QR code, signatu
 })
 
 test('PDV reserves and starts the database document before local transmission and server verification', () => {
-  const reserveIndex = web.indexOf("'reserve_nfce_document'")
-  const beginIndex = web.indexOf("'begin_nfce_transmission'")
-  const emissionIndex = web.indexOf("bridgeFetch('/fiscal/nfce/emit'")
-  const verifyIndex = web.indexOf("'nfce-authorized-result'")
+  const emissionStart = web.indexOf('async function emitNfceForLastSale')
+  const emissionEnd = web.indexOf('\n  async function ', emissionStart + 1)
+  const emission = web.slice(emissionStart, emissionEnd)
+  const reserveIndex = emission.indexOf("'reserve_nfce_document'")
+  const prepareIndex = emission.indexOf("bridgeFetch('/fiscal/nfce/prepare'")
+  const beginIndex = emission.indexOf("'begin_nfce_transmission'")
+  const sendIndex = emission.indexOf("bridgeFetch('/fiscal/nfce/send'")
+  const finishIndex = emission.indexOf('await finishNfceResult(')
 
-  assert.ok(reserveIndex >= 0 && reserveIndex < beginIndex)
-  assert.ok(beginIndex < emissionIndex && emissionIndex < verifyIndex)
+  assert.ok(reserveIndex >= 0 && reserveIndex < prepareIndex)
+  assert.ok(prepareIndex < beginIndex && beginIndex < sendIndex && sendIndex < finishIndex)
+  assert.match(web, /supabase\.functions\.invoke\(\s*'nfce-authorized-result'/)
   assert.match(web, /nfce_authorization_mode !== configuration\.nfce_environment/)
-  assert.match(desktop, /\/fiscal\/nfce\/emit' && !origin/)
+  assert.match(
+    desktop,
+    /\['\/fiscal\/nfce\/emit',\s*'\/fiscal\/nfce\/prepare',\s*'\/fiscal\/nfce\/send',\s*'\/fiscal\/nfce\/recover',\s*'\/fiscal\/nfce\/reconcile'\]\.includes\(url\.pathname\)\s*&&\s*!origin/,
+  )
   assert.match(desktop, /A emissão em produção permanece bloqueada até o aplicativo validar diretamente a reserva fiscal no Supabase/)
 })

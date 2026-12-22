@@ -1,14 +1,16 @@
 {
   "name": "supermarket-desktop",
   "private": true,
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Aplicativo desktop SuperMarket",
   "author": "SuperMarket",
   "main": "src/main.cjs",
   "type": "commonjs",
   "scripts": {
     "dev": "electron .",
-    "build": "electron-builder --win nsis"
+    "build": "electron-builder --win nsis",
+    "postbuild": "node scripts/write-installer-checksum.cjs",
+    "test:installer-hash": "node --test scripts/write-installer-checksum.test.cjs"
   },
   "dependencies": {
     "@adatechnology/fiscal-provider": "^0.11.0",

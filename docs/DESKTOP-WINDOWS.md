@@ -1,16 +1,23 @@
 # Aplicativo Windows SuperMarket
 
-## Arquivo de instalacao
+## Arquivo de instalação
 
-O instalador de teste e:
+O release público existente é o **v1.0.4**:
+[SuperMarket 1.0.4 para Windows](https://github.com/danielsousadev2009-coder/supermercado-sistema-/releases/tag/v1.0.4).
+Ele não foi alterado por esta correção.
 
-`apps/desktop/dist/SuperMarket-1.0.4-Setup.exe`
+O manifesto local foi avançado para **1.0.5**, que é um candidato ainda não
+publicado. Gere o instalador e o arquivo de checksum a partir do executável com:
 
-SHA-256 do build atual:
-`945f93eba7c3bc24a251f337f64596b59725f072be799588e79e1a4850d8dfd0`
+```bash
+npm run desktop:build
+```
 
-Tamanho: 121352590 bytes. Compilado no Linux; nao testado nem assinado no
-Windows.
+O `postbuild` calcula o SHA-256 do
+`apps/desktop/dist/SuperMarket-1.0.5-Setup.exe` e grava o resultado ao lado do
+executável como `.exe.sha256`. O valor não deve ser copiado manualmente para
+código ou documentação. Uma compilação local não significa que houve release,
+assinatura Authenticode ou teste no Windows.
 
 O instalador:
 
@@ -105,10 +112,21 @@ Para um teste limpo e isolado, abra PowerShell na raiz do projeto e execute:
 & ".\apps\desktop\scripts\validate-windows-install.ps1"
 ```
 
-O roteiro calcula SHA-256 e verifica Authenticode do instalador, instala em
-`SuperMarket-Validation`, inicia o app com diretórios de dados isolados e verifica
-o Local Bridge nas portas 8847–8849. Para exigir correspondência com um hash
-fornecido pelo responsável, use `-ExpectedInstallerSha256 '<SHA-256>'`.
+O roteiro calcula o SHA-256 do arquivo escolhido e compara com o sidecar
+`.exe.sha256`. Por padrão, escolhe o instalador da versão atual do
+`apps/desktop/package.json`; instaladores de outras versões exigem
+`-InstallerPath`. Para validar um executável baixado do release público, use o
+digest exibido pelo próprio GitHub:
+
+```powershell
+& ".\apps\desktop\scripts\validate-windows-install.ps1" `
+  -InstallerPath "$env:USERPROFILE\Downloads\SuperMarket-1.0.4-Setup.exe" `
+  -ExpectedInstallerSha256 "<SHA-256 publicado pelo GitHub>"
+```
+
+O roteiro instala em `SuperMarket-Validation`, inicia o app com diretórios de
+dados isolados e verifica o Local Bridge nas portas 8847–8849. Ele registra o
+estado Authenticode, mas isso não substitui assinatura de código válida.
 
 O roteiro pede que o operador feche o app pelo menu da bandeja e aguarda o
 encerramento normal. Depois reabre com os mesmos diretórios e consulta novamente

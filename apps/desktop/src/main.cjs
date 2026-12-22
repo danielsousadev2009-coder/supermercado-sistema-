@@ -19,7 +19,13 @@ const os = require('node:os')
 const { promisify } = require('node:util')
 const { execFile } = require('node:child_process')
 const fiscal = require('./fiscal.cjs')
-const nfceEmission = require('./nfce-emission.cjs')
+const { GerarCupomUseCase, NFeCore } = require('@brasil-fiscal/nfe')
+const {
+  createAdapter: createUninfeAdapter,
+  buildUnsignedNfceXml,
+  buildUnsignedNfeXml,
+  validAccessKey,
+} = require('./uninfe-adapter.cjs')
 const {
   readDiagnosticHistory,
   saveDiagnosticReport,
@@ -51,6 +57,9 @@ let scaleStable = false
 let scaleProcess = null
 let fiscalStatus = 'blocked'
 let fiscalNfeConnectionStatus = 'blocked'
+const uninfeAdapter = createUninfeAdapter({
+  userDataPath: app.getPath('userData'),
+})
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 if (!hasSingleInstanceLock) {
@@ -657,10 +666,10 @@ async function runDesktopDiagnosticChecks(expectedCnpj) {
 
     if (localCertificate && certificateValidation?.valid && certificateMatchesIssuer) {
       try {
-        const result = await nfceEmission.testNfceConnection({
-          issuer: { cnpj: expectedCnpj || localCertificate.cnpj, uf: 'MA' },
-          configuration: { environment: 'homologacao' },
-        }, localCertificate)
+        const result = await uninfeAdapter.requestStatus({
+          environment: 'homologacao',
+          model: '65',
+        })
         checks.push(diagnosticCheck(
           'mtls_soap',
           'homologation',
@@ -753,14 +762,14 @@ async function runDesktopDiagnosticChecks(expectedCnpj) {
   checks.push(diagnosticCheck(
     'fiscal_module',
     'technical',
-    'Módulo fiscal',
-    typeof nfceEmission.testNfceConnection === 'function' &&
-      typeof nfceEmission.emitNfce === 'function'
+    'Módulo fiscal UniNFe',
+    typeof uninfeAdapter.submitXml === 'function' &&
+      typeof uninfeAdapter.requestStatus === 'function'
       ? 'passed'
       : 'failed',
-    typeof nfceEmission.testNfceConnection === 'function' &&
-      typeof nfceEmission.emitNfce === 'function'
-      ? 'Módulo NFC-e modelo 65 carregado; emissão não foi executada pelo diagnóstico.'
+    typeof uninfeAdapter.submitXml === 'function' &&
+      typeof uninfeAdapter.requestStatus === 'function'
+      ? 'Adaptador UniNFe modelo 55/65 carregado; emissão não foi executada pelo diagnóstico.'
       : 'O módulo fiscal não carregou todas as funções esperadas.',
   ))
 
@@ -872,6 +881,38 @@ async function printWindowsText(printerName, text) {
   }
 }
 
+async function printWindowsPdf(printerName, base64Pdf) {
+  if (process.platform !== 'win32') throw new Error('Impressão fiscal disponível apenas no Windows.')
+  if (!/^[A-Za-z0-9+/=\r\n]+$/.test(String(base64Pdf || ''))) {
+    throw new Error('PDF fiscal inválido.')
+  }
+  const pdf = Buffer.from(String(base64Pdf).replace(/\s/g, ''), 'base64')
+  if (pdf.subarray(0, 4).toString() !== '%PDF') throw new Error('O documento fiscal não é um PDF válido.')
+  const printers = await listWindowsPrinters()
+  const printer = printerName ||
+    printers.find(item => /epson|tm-|t20|t88|tmt|receipt/i.test(`${item.name} ${item.driver}`))?.name
+  if (!printer) throw new Error('Nenhuma impressora foi selecionada.')
+  const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'zenira-fiscal-print-'))
+  const file = path.join(tempDir, 'documento-fiscal.pdf')
+  try {
+    await fs.promises.writeFile(file, pdf, { mode: 0o600, flag: 'wx' })
+    const escapedPrinter = printer.replaceAll("'", "''")
+    const escapedFile = file.replaceAll("'", "''")
+    const script = [
+      `$documento='${escapedFile}'`,
+      `$impressora='${escapedPrinter}'`,
+      `Start-Process -FilePath $documento -Verb PrintTo -ArgumentList $impressora -Wait`,
+    ].join(';')
+    await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      windowsHide: true,
+      timeout: 60_000,
+    })
+    return printer
+  } finally {
+    await fs.promises.rm(tempDir, { recursive: true, force: true })
+  }
+}
+
 function readJson(request) {
   return new Promise((resolve, reject) => {
     let body = ''
@@ -899,6 +940,40 @@ function sendJson(response, status, payload) {
   response.end(JSON.stringify(payload))
 }
 
+async function buildNfceReconciliationPayload(documentId, operation) {
+  const certificate = await loadLocalNfeCertificate()
+  if (!certificate) {
+    throw new Error('O certificado local não está disponível para a atestação.')
+  }
+  const danfce = await new GerarCupomUseCase().execute(operation.authorizedXml)
+  const qrCode = String(operation.authorizedXml)
+    .match(/<qrCode>([\s\S]*?)<\/qrCode>/)?.[1]?.replaceAll('&amp;', '&') || null
+  if (!qrCode) throw new Error('O XML autorizado não contém QR Code da NFC-e.')
+
+  const signedXml = String(operation.authorizedXml).match(/<NFe\b[\s\S]*?<\/NFe>/)?.[0] ||
+    String(operation.authorizedXml)
+  const attestation = fiscal.createNfceAuthorizationAttestation({
+    documentId,
+    environment: operation.environment,
+    accessKey: operation.accessKey,
+    protocol: operation.protocol,
+    sefazStatus: operation.sefazStatus,
+    authorizedAt: operation.authorizedAt,
+    signedXml,
+    authorizedXml: operation.authorizedXml,
+    danfce,
+    certificateBase64: certificate.certificateBase64,
+    password: certificate.password,
+  })
+  return {
+    ...operation,
+    success: true,
+    danfceBase64: danfce.toString('base64'),
+    authorizationAttestation: attestation,
+    qrCode,
+  }
+}
+
 function startBridge(portIndex = 0) {
   if (bridgeServer) return
   const server = http.createServer(async (request, response) => {
@@ -923,7 +998,10 @@ function startBridge(portIndex = 0) {
       return sendJson(response, 403, { error: 'Cliente Electron não autenticado' })
     }
     const url = new URL(request.url || '/', 'http://127.0.0.1')
-    if (request.method === 'POST' && url.pathname === '/fiscal/nfce/emit' && !origin) {
+    if (request.method === 'POST' &&
+        ['/fiscal/nfce/emit', '/fiscal/nfce/prepare', '/fiscal/nfce/send',
+          '/fiscal/nfce/recover', '/fiscal/nfce/reconcile'].includes(url.pathname) &&
+        !origin) {
       return sendJson(response, 403, { success: false, error: 'Emissão fiscal exige origem autenticada do aplicativo.' })
     }
     if (request.method === 'GET' && url.pathname === '/diagnostics/history') {
@@ -1089,27 +1167,52 @@ function startBridge(portIndex = 0) {
         return sendJson(response, 501, { success: false, error: error.message })
       }
     }
+    if (request.method === 'POST' && url.pathname === '/printer/fiscal') {
+      try {
+        const body = await readJson(request)
+        if (typeof body.pdfBase64 !== 'string') {
+          return sendJson(response, 400, { success: false, error: 'PDF fiscal obrigatório.' })
+        }
+        const printer = await printWindowsPdf(body.printerName, body.pdfBase64)
+        return sendJson(response, 200, { success: true, printer })
+      } catch (error) {
+        return sendJson(response, 501, { success: false, error: error.message })
+      }
+    }
     if (request.method === 'GET' && url.pathname === '/fiscal/status') {
-      return sendJson(response, 200, {
-        status: fiscalStatus,
-        provider: '@brasil-fiscal/nfe',
-        environment: 'homologacao',
-        capabilities: {
-          nfce: true,
-          nfce_emission: true,
-          nfce_production_supported: true,
-          nfce_production_default_state: 'blocked',
-          nfce_production_blocker: 'A ativação exige autorização NFC-e de homologação verificada, CSC de produção local, perfis fiscais revisados e confirmação explícita do proprietário.',
-          nfce_connection_test: true,
-          nfce_cancellation: true,
-          xml_generation: true,
-          digital_signature: true,
-          transmission: true,
-          authorization: true,
-          danfce: true,
-          contingency: false,
-        },
-      })
+      uninfeAdapter.status()
+        .then(uninfeStatus => sendJson(response, 200, {
+          status: fiscalStatus,
+          provider: 'UniNFe Monitor',
+          motor: 'uninfe',
+          environment: 'homologacao',
+          uninfe: uninfeStatus,
+          capabilities: {
+            nfce: true,
+            nfce_emission: true,
+            nfce_production_supported: true,
+            nfce_production_default_state: 'blocked',
+            nfce_production_blocker: 'A ativação exige autorização NFC-e de homologação verificada, CSC de produção local, perfis fiscais revisados e confirmação explícita do proprietário.',
+            nfce_connection_test: true,
+            nfce_cancellation: true,
+            nfe_emission: true,
+            nfe_connection_test: true,
+            xml_generation: true,
+            digital_signature: true,
+            transmission: true,
+            authorization: true,
+            danfce: true,
+            danfe: true,
+            contingency: true,
+          },
+        }))
+        .catch(error => sendJson(response, 500, {
+          status: fiscalStatus,
+          provider: 'UniNFe Monitor',
+          motor: 'uninfe',
+          error: error instanceof Error ? error.message : 'Não foi possível consultar o UniNFe.',
+        }))
+      return
     }
     const sharedCertificatePaths = new Set([
       '/fiscal/nfe/certificate/status',
@@ -1117,13 +1220,6 @@ function startBridge(portIndex = 0) {
       '/fiscal/nfe/certificate/configure',
       '/fiscal/nfe/certificate/clear',
     ])
-    if (url.pathname.startsWith('/fiscal/nfe/') && !sharedCertificatePaths.has(url.pathname)) {
-      return sendJson(response, 410, {
-        success: false,
-        status: 'unsupported_model',
-        error: 'O sistema foi focado em NFC-e modelo 65. Operações NF-e modelo 55 foram desativadas.',
-      })
-    }
     if (request.method === 'GET' && url.pathname === '/fiscal/nfe/certificate/status') {
       try {
         const certificate = await loadLocalNfeCertificate()
@@ -1257,16 +1353,10 @@ function startBridge(portIndex = 0) {
     if (request.method === 'POST' && url.pathname === '/fiscal/nfce/test-connection') {
       try {
         const body = await readJson(request)
-        const certificate = await loadLocalNfeCertificate()
-        if (!certificate) {
-          return sendJson(response, 400, {
-            success: false,
-            status: 'missing_certificate',
-            error: 'Configure o certificado A1 neste computador para testar a SEFAZ.',
-          })
-        }
-        const csc = await loadLocalNfceCsc()
-        const result = await nfceEmission.testNfceConnection(body, certificate, csc)
+        const result = await uninfeAdapter.requestStatus({
+          environment: body?.configuration?.environment || 'homologacao',
+          model: '65',
+        })
         return sendJson(response, result.success ? 200 : 502, result)
       } catch (error) {
         return sendJson(response, 400, {
@@ -1276,7 +1366,27 @@ function startBridge(portIndex = 0) {
         })
       }
     }
-    if (request.method === 'POST' && url.pathname === '/fiscal/nfce/emit') {
+    if (request.method === 'POST' && url.pathname === '/fiscal/nfce/send') {
+      try {
+        const body = await readJson(request)
+        const operation = await uninfeAdapter.sendPrepared(body?.documentId)
+        return sendJson(response, 202, {
+          success: true,
+          status: 'queued',
+          message: 'NFC-e enviada ao UniNFe e aguardando o retorno fiscal.',
+          accessKey: operation.accessKey,
+          documentId: operation.documentId,
+        })
+      } catch (error) {
+        return sendJson(response, 400, {
+          success: false,
+          status: 'send_failed',
+          error: error instanceof Error ? error.message : 'Não foi possível enviar a NFC-e preparada.',
+        })
+      }
+    }
+    if (request.method === 'POST' &&
+        ['/fiscal/nfce/emit', '/fiscal/nfce/prepare'].includes(url.pathname)) {
       try {
         const body = await readJson(request)
         if (!body || typeof body !== 'object' || Array.isArray(body) ||
@@ -1303,17 +1413,58 @@ function startBridge(portIndex = 0) {
           })
         }
         const csc = await loadLocalNfceCsc(body.configuration?.environment)
-        const result = await nfceEmission.emitNfce(body, certificate, csc)
-        if (result.success) {
-          try {
-            result.localDocuments = await storeAuthorizedNfceDocuments(result)
-          } catch (storageError) {
-            result.localStorageError = storageError instanceof Error
-              ? storageError.message
-              : 'Não foi possível salvar os documentos NFC-e localmente.'
-          }
+        if (!csc) {
+          return sendJson(response, 400, {
+            success: false,
+            status: 'missing_csc',
+            error: 'Configure o CSC e o ID Token antes de emitir NFC-e.',
+          })
         }
-        return sendJson(response, result.success ? 200 : result.status === 'rejected' ? 422 : 502, result)
+        const certificatePath = path.join(app.getPath('temp'), `zenira-a1-${crypto.randomUUID()}.pfx`)
+        await fs.promises.writeFile(certificatePath, Buffer.from(certificate.certificateBase64, 'base64'), {
+          mode: 0o600,
+          flag: 'wx',
+        })
+        try {
+          await uninfeAdapter.prepare({
+            environment: body.configuration.environment,
+            cnpj: body.issuer.cnpj,
+            uf: body.issuer.uf,
+            cscId: csc.cscId,
+            csc: csc.csc,
+            certificatePath,
+            certificatePassword: certificate.password,
+          })
+        } finally {
+          await fs.promises.rm(certificatePath, { force: true })
+        }
+        const prepared = buildUnsignedNfceXml(body)
+        const operation = await uninfeAdapter.prepareXml({
+          documentId: body.documentId,
+          model: '65',
+          xml: prepared.xml,
+          environment: body.configuration.environment,
+          series: prepared.series,
+          number: prepared.number,
+          cnpj: prepared.cnpj,
+        })
+        if (url.pathname === '/fiscal/nfce/prepare') {
+          return sendJson(response, 200, {
+            success: true,
+            status: 'prepared',
+            accessKey: operation.accessKey,
+            documentId: operation.documentId,
+          })
+        }
+        const result = await uninfeAdapter.sendPrepared(body.documentId)
+        return sendJson(response, 202, {
+          success: true,
+          status: 'queued',
+          message: 'NFC-e enviada ao UniNFe e aguardando o retorno fiscal.',
+          accessKey: result.accessKey,
+          documentId: result.documentId,
+          unsignedXml: prepared.xml,
+        })
       } catch (error) {
         const transmissionUnknown = error?.transmissionUnknown === true
         return sendJson(response, transmissionUnknown ? 502 : 400, {
@@ -1334,15 +1485,15 @@ function startBridge(portIndex = 0) {
             error: 'O cancelamento em produção permanece bloqueado até a persistência verificável do evento fiscal.',
           })
         }
-        const certificate = await loadLocalNfeCertificate()
-        if (!certificate) {
-          return sendJson(response, 400, {
-            success: false,
-            status: 'missing_certificate',
-            error: 'Configure o certificado A1 neste computador antes de cancelar.',
-          })
-        }
-        const result = await nfceEmission.cancelNfce(body, certificate)
+        const result = await uninfeAdapter.cancel({
+          documentId: body.documentId,
+          accessKey: body.accessKey,
+          protocol: body.protocol,
+          justification: body.justification,
+          model: '65',
+          environment: body.environment || 'homologacao',
+          cnpj: body.cnpj,
+        })
         return sendJson(response, result.success ? 200 : 422, result)
       } catch (error) {
         return sendJson(response, 400, {
@@ -1350,6 +1501,218 @@ function startBridge(portIndex = 0) {
           status: 'cancellation_failed',
           error: error instanceof Error ? error.message : 'Não foi possível cancelar a NFC-e.',
         })
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/uninfe/prepare') {
+      try {
+        const body = await readJson(request)
+        const certificate = await loadLocalNfeCertificate()
+        if (!certificate) {
+          return sendJson(response, 400, { success: false, error: 'Configure o certificado A1 antes de preparar o UniNFe.' })
+        }
+        const csc = await loadLocalNfceCsc(body.environment || 'homologacao')
+        const certificatePath = path.join(app.getPath('temp'), `zenira-a1-${crypto.randomUUID()}.pfx`)
+        await fs.promises.writeFile(certificatePath, Buffer.from(certificate.certificateBase64, 'base64'), {
+          mode: 0o600,
+          flag: 'wx',
+        })
+        try {
+          await uninfeAdapter.prepare({
+            environment: body.environment || 'homologacao',
+            cnpj: body.cnpj,
+            uf: body.uf || 'MA',
+            cscId: csc?.cscId || '',
+            csc: csc?.csc || '',
+            certificatePath,
+            certificatePassword: certificate.password,
+          })
+        } finally {
+          await fs.promises.rm(certificatePath, { force: true })
+        }
+        const status = await uninfeAdapter.status()
+        return sendJson(response, 200, { success: true, configured: true, uninfe: status })
+      } catch (error) {
+        return sendJson(response, 400, {
+          success: false,
+          error: error instanceof Error ? error.message : 'Não foi possível preparar o UniNFe.',
+        })
+      }
+    }
+    if (request.method === 'GET' && url.pathname === '/uninfe/status') {
+      try {
+        return sendJson(response, 200, await uninfeAdapter.status())
+      } catch (error) {
+        return sendJson(response, 500, { error: error.message })
+      }
+    }
+    if (request.method === 'GET' && url.pathname === '/uninfe/operations') {
+      try {
+        return sendJson(response, 200, { operations: await uninfeAdapter.listOperations() })
+      } catch (error) {
+        return sendJson(response, 500, { error: error.message })
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/uninfe/reconcile') {
+      try {
+        const body = await readJson(request)
+        const operation = await uninfeAdapter.reconcile(body.documentId)
+        return sendJson(response, 200, operation || { success: false, status: 'not_found' })
+      } catch (error) {
+        return sendJson(response, 400, { success: false, error: error.message })
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/fiscal/nfce/reconcile') {
+      try {
+        const body = await readJson(request)
+        const operation = await uninfeAdapter.reconcile(body.documentId)
+        if (!operation?.success) {
+          return sendJson(response, operation ? 202 : 404, operation || { success: false, status: 'not_found' })
+        }
+        return sendJson(response, 200, await buildNfceReconciliationPayload(body.documentId, operation))
+      } catch (error) {
+        return sendJson(response, 400, { success: false, status: 'reconciliation_failed', error: error.message })
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/fiscal/nfce/recover') {
+      try {
+        const body = await readJson(request)
+        const operation = await uninfeAdapter.reconcile(body.documentId)
+        if (!operation) {
+          return sendJson(response, 409, {
+            success: false,
+            status: 'unknown',
+            error: 'A operação NFC-e não foi encontrada neste computador. Não retransmita sem localizar a chave.',
+          })
+        }
+        if (operation.success) {
+          return sendJson(response, 200, await buildNfceReconciliationPayload(body.documentId, operation))
+        }
+        if (operation.status === 'rejected' || operation.status === 'not_transmitted') {
+          return sendJson(response, 200, operation)
+        }
+        const accessKey = operation.accessKey || body.accessKey
+        if (!validAccessKey(accessKey, '65')) {
+          return sendJson(response, 409, {
+            success: false,
+            status: 'unknown',
+            error: 'A chave da tentativa NFC-e não está disponível neste computador. Não retransmita.',
+          })
+        }
+        const situation = await uninfeAdapter.requestSituation({
+          documentId: body.documentId,
+          accessKey,
+          model: '65',
+          environment: 'homologacao',
+        })
+        return sendJson(response, 202, situation)
+      } catch (error) {
+        return sendJson(response, 400, {
+          success: false,
+          status: 'recovery_failed',
+          error: error instanceof Error ? error.message : 'Não foi possível consultar a NFC-e pendente.',
+        })
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/uninfe/situation') {
+      try {
+        const body = await readJson(request)
+        const operation = await uninfeAdapter.requestSituation({
+          documentId: body.documentId,
+          accessKey: body.accessKey,
+          model: body.model,
+        })
+        return sendJson(response, 200, operation || { success: false, status: 'not_found' })
+      } catch (error) {
+        return sendJson(response, 400, { success: false, error: error.message })
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/fiscal/nfe/test-status') {
+      try {
+        const body = await readJson(request)
+        const result = await uninfeAdapter.requestStatus({
+          environment: 'homologacao',
+          model: '55',
+        })
+        return sendJson(response, result.success ? 200 : 502, result)
+      } catch (error) {
+        return sendJson(response, 400, { success: false, error: error.message })
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/fiscal/nfe/emit') {
+      try {
+        const body = await readJson(request)
+        if (!body?.documentId) {
+          return sendJson(response, 400, { success: false, status: 'invalid_request', error: 'Reserve uma NF-e antes de transmitir.' })
+        }
+        const certificate = await loadLocalNfeCertificate()
+        if (!certificate) {
+          return sendJson(response, 400, { success: false, status: 'missing_certificate', error: 'Configure o certificado A1 antes de emitir NF-e.' })
+        }
+        const certificatePath = path.join(app.getPath('temp'), `zenira-a1-${crypto.randomUUID()}.pfx`)
+        await fs.promises.writeFile(certificatePath, Buffer.from(certificate.certificateBase64, 'base64'), {
+          mode: 0o600,
+          flag: 'wx',
+        })
+        try {
+          await uninfeAdapter.prepare({
+            environment: 'homologacao',
+            cnpj: body.issuer.cnpj,
+            uf: body.issuer.uf,
+            certificatePath,
+            certificatePassword: certificate.password,
+          })
+        } finally {
+          await fs.promises.rm(certificatePath, { force: true })
+        }
+        const prepared = buildUnsignedNfeXml(body)
+        const result = await uninfeAdapter.submitXml({
+          documentId: body.documentId,
+          model: '55',
+          nfe: prepared.nfe,
+          environment: 'homologacao',
+          series: prepared.series,
+          number: prepared.number,
+          cnpj: prepared.cnpj,
+        })
+        return sendJson(response, 202, {
+          success: true,
+          status: 'queued',
+          message: 'NF-e enviada ao UniNFe e aguardando o retorno fiscal.',
+          accessKey: result.accessKey,
+          documentId: result.documentId,
+          unsignedXml: prepared.xml,
+        })
+      } catch (error) {
+        return sendJson(response, 400, { success: false, status: 'not_transmitted', error: error.message })
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/fiscal/nfe/reconcile') {
+      try {
+        const body = await readJson(request)
+        const operation = await uninfeAdapter.reconcile(body.documentId)
+        if (!operation?.success) {
+          return sendJson(response, operation ? 202 : 404, operation || { success: false, status: 'not_found' })
+        }
+        const certificate = await loadLocalNfeCertificate()
+        if (!certificate) {
+          return sendJson(response, 400, { success: false, status: 'missing_certificate', error: 'O certificado local não está disponível para gerar o DANFE.' })
+        }
+        const provider = NFeCore.create({
+          pfx: Buffer.from(certificate.certificateBase64, 'base64'),
+          senha: certificate.password,
+          certificate: fiscal.createForgeNfeCertificateProvider(
+            certificate.certificateBase64,
+            certificate.password,
+          ),
+          ambiente: 'homologacao',
+          uf: 'MA',
+          sincrono: true,
+        })
+        const danfe = await provider.danfe(operation.authorizedXml)
+        operation.danfeBase64 = danfe.toString('base64')
+        return sendJson(response, 200, { success: true, ...operation })
+      } catch (error) {
+        return sendJson(response, 400, { success: false, status: 'reconciliation_failed', error: error.message })
       }
     }
     if (url.pathname.startsWith('/fiscal/nfce/')) {

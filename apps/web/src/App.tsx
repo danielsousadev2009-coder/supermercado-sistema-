@@ -2194,6 +2194,31 @@ function CashRegisterPage() {
 type CartItem = Product & { quantity: number }
 type Customer = { id: string; name: string; phone: string | null }
 type CreditInstallmentInput = { dueDate: string; amount: string }
+type PendingNfceDocument = {
+  id: string
+  sale_id: string
+  status: 'pending' | 'transmitting'
+  environment: string
+  series: number
+  number: number
+  access_key: string | null
+  sefaz_message: string | null
+  created_at: string
+}
+type NfceBridgeResult = {
+  success?: boolean
+  status?: string
+  error?: string
+  message?: string
+  accessKey?: string
+  protocol?: string
+  environment?: string
+  sefazStatus?: string | null
+  signedXml?: string | null
+  authorizationAttestation?: Record<string, unknown>
+  danfceBase64?: string
+  queryQueued?: boolean
+}
 
 const pendingSaleRequestStorageKey = 'zenira.pending-sale-request.v1'
 
@@ -2234,9 +2259,37 @@ function PDV({ onOpenCashRegister }: {
   const [pendingSaleRequest, setPendingSaleRequest] = useState(Boolean(storedSaleRequestKey))
   const [pendingRequestRetryable, setPendingRequestRetryable] = useState(false)
   const [resolvingSaleRequest, setResolvingSaleRequest] = useState(Boolean(storedSaleRequestKey))
+  const [pendingNfceDocuments, setPendingNfceDocuments] = useState<PendingNfceDocument[]>([])
+  const [loadingPendingNfce, setLoadingPendingNfce] = useState(false)
+  const [recoveringNfceId, setRecoveringNfceId] = useState('')
+
+  async function loadPendingNfce() {
+    if (!supabase) return
+    setLoadingPendingNfce(true)
+    try {
+      const { data: storeId, error: storeError } = await supabase.rpc('current_store_id')
+      if (storeError) throw new Error(storeError.message)
+      if (!storeId) throw new Error('Estabelecimento não encontrado para consultar NFC-e pendente.')
+      const { data, error } = await supabase.from('fiscal_documents')
+        .select('id,sale_id,status,environment,series,number,access_key,sefaz_message,created_at')
+        .eq('store_id', storeId)
+        .eq('document_type', 'nfce')
+        .eq('environment', 'homologacao')
+        .in('status', ['pending', 'transmitting'])
+        .order('created_at', { ascending: false })
+        .limit(20)
+      if (error) throw new Error(error.message)
+      setPendingNfceDocuments((data || []) as PendingNfceDocument[])
+    } catch (error) {
+      setMessage(`Não foi possível carregar as NFC-e pendentes. ${error instanceof Error ? error.message : ''}`)
+    } finally {
+      setLoadingPendingNfce(false)
+    }
+  }
 
   useEffect(() => {
     if (!supabase) return
+    void loadPendingNfce()
     if (saleRequestKeyRef.current) void resolvePendingSaleRequest()
     void supabase.rpc('get_cash_register_summary').then(({ data, error }) => {
       if (error) {
@@ -2501,6 +2554,9 @@ function PDV({ onOpenCashRegister }: {
       setLastSaleDiscount(Number(discount || 0))
       setLastSaleReceived(payment === 'cash' ? String(received || '0') : '0')
       setLastSalePayment(({ cash: 'DINHEIRO', debit: 'DÉBITO', credit: 'CRÉDITO', pix: 'PIX', store_credit: 'FIADO' })[payment])
+      if (payment !== 'store_credit') {
+        void emitNfceForLastSale(String(data), ({ cash: 'DINHEIRO', debit: 'DÉBITO', credit: 'CRÉDITO', pix: 'PIX', store_credit: 'FIADO' })[payment])
+      }
       setCart([])
       setReceived('')
       setDiscount('0')
@@ -2523,8 +2579,140 @@ function PDV({ onOpenCashRegister }: {
     }
   }
 
-  async function emitNfceForLastSale() {
-    if (!supabase || !lastSaleId || issuingNfce || lastSalePayment === 'FIADO') return
+  async function pollNfceReconciliation(
+    documentId: string,
+    initialResult: NfceBridgeResult,
+    waitForSituation = false,
+  ) {
+    let result = initialResult
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      await new Promise(resolve => window.setTimeout(resolve, 500))
+      const response = await bridgeFetch('/fiscal/nfce/reconcile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ documentId }),
+      })
+      const reconciled = await response.json() as NfceBridgeResult
+      result = reconciled
+      const status = reconciled.status || ''
+      if (reconciled.success || ['rejected', 'not_transmitted'].includes(status) ||
+          (!waitForSituation && status === 'unknown')) {
+        break
+      }
+    }
+    return result
+  }
+
+  async function finishNfceResult(documentId: string, result: NfceBridgeResult) {
+    if (!supabase) throw new Error('Supabase não está configurado.')
+    if (!result.success) {
+      if (result.status === 'rejected' || result.status === 'not_transmitted') {
+        const { error } = await supabase.rpc('record_nfce_non_authorized_result', {
+          p_document_id: documentId,
+          p_status: result.status,
+          p_access_key: result.accessKey || null,
+          p_xml_signed: result.signedXml || null,
+          p_sefaz_status: result.sefazStatus || null,
+          p_sefaz_message: result.message || result.error || null,
+        })
+        if (error) throw new Error(`Resultado NFC-e não foi salvo: ${error.message}`)
+      }
+      await loadPendingNfce()
+      if (result.status === 'unknown' || result.status === 'pending' || result.status === 'queued') {
+        setMessage(`NFC-e continua pendente. Não emita novamente até confirmar a situação. ${result.message || ''}`)
+      } else {
+        setMessage(result.error || result.message || 'A SEFAZ não confirmou a autorização NFC-e.')
+      }
+      return
+    }
+    if (!result.authorizationAttestation || !result.danfceBase64) {
+      throw new Error(`A NFC-e pode ter sido autorizada, mas faltam documentos para validar a chave ${result.accessKey}. Não retransmita.`)
+    }
+
+    const { data: verifiedResult, error: verificationError } = await supabase.functions.invoke(
+      'nfce-authorized-result',
+      {
+        body: {
+          authorizationAttestation: result.authorizationAttestation,
+          danfceBase64: result.danfceBase64,
+        },
+      },
+    )
+    if (verificationError) {
+      throw new Error(`A SEFAZ autorizou a NFC-e, mas o registro seguro falhou. Não retransmita; chave ${result.accessKey}. ${verificationError.message}`)
+    }
+    if (verifiedResult?.success !== true) {
+      throw new Error(`A SEFAZ autorizou a NFC-e, mas o registro seguro foi recusado. Não retransmita; chave ${result.accessKey}. ${verifiedResult?.error || ''}`)
+    }
+    const pdfBytes = Uint8Array.from(atob(result.danfceBase64), character => character.charCodeAt(0))
+    const pdfUrl = URL.createObjectURL(new Blob([pdfBytes], { type: 'application/pdf' }))
+    const download = document.createElement('a')
+    download.href = pdfUrl
+    download.download = `DANFCE-${result.accessKey}.pdf`
+    download.click()
+    try {
+      const printResponse = await bridgeFetch('/printer/fiscal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pdfBase64: result.danfceBase64,
+          printerName: localStorage.getItem('selected_printer') || undefined,
+        }),
+      })
+      const printResult = await printResponse.json()
+      if (!printResponse.ok || !printResult.success) {
+        throw new Error(printResult.error || 'A impressão fiscal não foi confirmada.')
+      }
+    } catch {
+      setMessage(`NFC-e autorizada. DANFCE gerado, mas a impressão automática não pôde ser confirmada. Chave: ${result.accessKey}.`)
+    }
+    window.setTimeout(() => URL.revokeObjectURL(pdfUrl), 60_000)
+    await loadPendingNfce()
+    setMessage(`NFC-e autorizada e registrada em ${result.environment}. Chave: ${result.accessKey}. Protocolo: ${result.protocol}.`)
+  }
+
+  async function recoverPendingNfce(document: PendingNfceDocument) {
+    if (document.status === 'pending') {
+      await emitNfceForLastSale(document.sale_id, 'DÉBITO', true)
+      return
+    }
+    if (issuingNfce || !supabase) return
+    setRecoveringNfceId(document.id)
+    setIssuingNfce(true)
+    setMessage('Consultando a mesma chave na SEFAZ pelo UniNFe...')
+    try {
+      const response = await bridgeFetch('/fiscal/nfce/recover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          documentId: document.id,
+          accessKey: document.access_key || undefined,
+        }),
+      })
+      let result = await response.json()
+      if (response.status === 202 && result.queryQueued) {
+        result = await pollNfceReconciliation(document.id, result, true)
+      }
+      await finishNfceResult(document.id, result)
+    } catch (error) {
+      await loadPendingNfce()
+      setMessage(error instanceof Error ? error.message : 'Não foi possível recuperar a NFC-e pendente.')
+    } finally {
+      setRecoveringNfceId('')
+      setIssuingNfce(false)
+    }
+  }
+
+  async function emitNfceForLastSale(
+    saleId = lastSaleId,
+    salePayment = lastSalePayment,
+    resumePending = false,
+  ) {
+    if (!supabase || !saleId || issuingNfce || salePayment === 'FIADO') return
+    if (!resumePending && pendingNfceDocuments.some(document => document.sale_id === saleId)) {
+      setMessage('Esta venda já tem uma NFC-e pendente. Consulte a situação antes de tentar novamente.')
+      return
+    }
     setIssuingNfce(true)
     setMessage('')
     try {
@@ -2549,15 +2737,15 @@ function PDV({ onOpenCashRegister }: {
           .single(),
         supabase.from('sales')
           .select('id,number,total,discount,status')
-          .eq('id', lastSaleId)
+          .eq('id', saleId)
           .eq('store_id', storeId)
           .single(),
         supabase.from('sale_items')
           .select('product_id,name,quantity,unit_price,total')
-          .eq('sale_id', lastSaleId),
+          .eq('sale_id', saleId),
         supabase.from('sale_payments')
           .select('method,amount')
-          .eq('sale_id', lastSaleId),
+          .eq('sale_id', saleId),
       ])
       const readError = storeResult.error || configurationResult.error ||
         saleResult.error || itemsResult.error || paymentsResult.error
@@ -2599,12 +2787,41 @@ function PDV({ onOpenCashRegister }: {
 
       const { data: reservationData, error: reservationError } = await supabase.rpc(
         'reserve_nfce_document',
-        { p_sale_id: lastSaleId },
+        { p_sale_id: saleId },
       )
       if (reservationError) throw new Error(reservationError.message)
       const reservation = Array.isArray(reservationData) ? reservationData[0] : reservationData
       if (!reservation?.document_id || reservation.environment !== configuration.nfce_environment) {
         throw new Error('A reserva fiscal não corresponde ao ambiente NFC-e habilitado.')
+      }
+      const requestBody = {
+        documentId: reservation.document_id,
+        issuer: {
+          ...store,
+          uf: configuration.uf || store.state_code,
+          municipalityCode: configuration.ibge_municipality_code,
+        },
+        configuration: {
+          environment: reservation.environment,
+          crt: configuration.nfe_crt,
+          series: reservation.series,
+          number: reservation.number,
+          naturezaOperacao: configuration.nfe_nature_operation,
+        },
+        sale: {
+          ...sale,
+          items: saleItems,
+          payments: paymentsResult.data,
+        },
+      }
+      const prepareResponse = await bridgeFetch('/fiscal/nfce/prepare', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody),
+      })
+      const prepared = await prepareResponse.json() as NfceBridgeResult
+      if (!prepareResponse.ok || prepared.status !== 'prepared' || !prepared.accessKey) {
+        throw new Error(prepared.error || 'Não foi possível preparar a NFC-e localmente.')
       }
       const { data: transmissionData, error: transmissionError } = await supabase.rpc(
         'begin_nfce_transmission',
@@ -2617,77 +2834,37 @@ function PDV({ onOpenCashRegister }: {
         throw new Error('A reserva mudou antes de iniciar a transmissão. Consulte o documento fiscal.')
       }
 
-      const response = await bridgeFetch('/fiscal/nfce/emit', {
+      const sendResponse = await bridgeFetch('/fiscal/nfce/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          documentId: reservation.document_id,
-          issuer: {
-            ...store,
-            uf: configuration.uf || store.state_code,
-            municipalityCode: configuration.ibge_municipality_code,
-          },
-          configuration: {
-            environment: reservation.environment,
-            crt: configuration.nfe_crt,
-            series: reservation.series,
-            number: reservation.number,
-            naturezaOperacao: configuration.nfe_nature_operation,
-          },
-          sale: {
-            ...sale,
-            items: saleItems,
-            payments: paymentsResult.data,
-          },
-        }),
+        body: JSON.stringify({ documentId: reservation.document_id }),
       })
-      const result = await response.json()
-      if (!response.ok || !result.success) {
-        if (result.status === 'rejected' || result.status === 'not_transmitted' ||
-            result.status === 'sefaz_unavailable') {
-          const { error: recordError } = await supabase.rpc('record_nfce_non_authorized_result', {
-            p_document_id: reservation.document_id,
-            p_status: result.status === 'rejected' ? 'rejected' : 'not_transmitted',
-            p_access_key: result.accessKey || null,
-            p_xml_signed: result.signedXml || null,
-            p_sefaz_status: result.sefazStatus || null,
-            p_sefaz_message: result.message || result.error || null,
-          })
-          if (recordError) throw new Error(`Resultado NFC-e não foi salvo: ${recordError.message}`)
+      let result = await sendResponse.json() as NfceBridgeResult
+      if (!sendResponse.ok || result.status !== 'queued') {
+        throw new Error(result.error || 'A NFC-e preparada não foi enviada ao UniNFe.')
+      }
+      setMessage('NFC-e em processamento pelo UniNFe. Consultando o retorno da SEFAZ...')
+      result = await pollNfceReconciliation(reservation.document_id, result)
+      if (result.status === 'unknown' || result.status === 'pending' || result.status === 'queued') {
+        const recoveryResponse = await bridgeFetch('/fiscal/nfce/recover', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            documentId: reservation.document_id,
+            accessKey: prepared.accessKey,
+          }),
+        })
+        result = await recoveryResponse.json() as NfceBridgeResult
+        if (recoveryResponse.status === 202 && result.queryQueued) {
+          result = await pollNfceReconciliation(reservation.document_id, result, true)
         }
-        throw new Error(result.error || result.message || 'A SEFAZ não confirmou a autorização NFC-e.')
       }
-      if (!result.authorizationAttestation || !result.danfceBase64) {
-        throw new Error(`A NFC-e pode ter sido autorizada, mas faltam documentos para validar a chave ${result.accessKey}. Não retransmita.`)
-      }
-
-      const { data: verifiedResult, error: verificationError } = await supabase.functions.invoke(
-        'nfce-authorized-result',
-        {
-          body: {
-            authorizationAttestation: result.authorizationAttestation,
-            danfceBase64: result.danfceBase64,
-          },
-        },
-      )
-      if (verificationError) {
-        throw new Error(`A SEFAZ autorizou a NFC-e, mas o registro seguro falhou. Não retransmita; chave ${result.accessKey}. ${verificationError.message}`)
-      }
-      if (verifiedResult?.success !== true) {
-        throw new Error(`A SEFAZ autorizou a NFC-e, mas o registro seguro foi recusado. Não retransmita; chave ${result.accessKey}. ${verifiedResult?.error || ''}`)
-      }
-      const pdfBytes = Uint8Array.from(atob(result.danfceBase64), character => character.charCodeAt(0))
-      const pdfUrl = URL.createObjectURL(new Blob([pdfBytes], { type: 'application/pdf' }))
-      const download = document.createElement('a')
-      download.href = pdfUrl
-      download.download = `DANFCE-${result.accessKey}.pdf`
-      download.click()
-      window.setTimeout(() => URL.revokeObjectURL(pdfUrl), 60_000)
-      setMessage(`NFC-e autorizada e registrada em ${result.environment}. Chave: ${result.accessKey}. Protocolo: ${result.protocol}.`)
+      await finishNfceResult(reservation.document_id, result)
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Não foi possível concluir a emissão NFC-e.')
     } finally {
       setIssuingNfce(false)
+      await loadPendingNfce()
     }
   }
 
@@ -2852,6 +3029,18 @@ function PDV({ onOpenCashRegister }: {
   return (
     <><div className="title-row"><div><span className="title-icon"><CreditCard size={21}/></span><div><h1>PDV - Caixa 1</h1><p>Registro de vendas</p></div></div><div className="pdv-heading-actions"><span className={`online ${cashSessionStatus === 'open' ? '' : 'cash-control-pending'}`}>{cashSessionStatus === 'open' ? <><CircleCheck size={13}/> Caixa aberto</> : cashSessionStatus === 'loading' ? 'Verificando caixa...' : <><CircleAlert size={13}/> Caixa {cashSessionStatus === 'error' ? 'indisponível' : 'fechado'}</>}</span><button className="secondary-button" onClick={onOpenCashRegister}>Controle de Caixa</button></div></div>
     {cashSessionStatus !== 'open' && <div className="cash-control-warning"><CircleAlert size={15}/>{cashSessionStatus === 'loading' ? 'Verificando se existe uma sessão de caixa aberta.' : 'Abra e confira o caixa antes de finalizar vendas. O banco também bloqueia vendas sem sessão ativa.'}</div>}
+    {pendingNfceDocuments.length > 0 && <section className="nfce-recovery-panel" aria-live="polite">
+      <div><CircleAlert size={17}/><div><strong>NFC-e aguardando confirmação</strong><p>Não emita novamente estas vendas. Consulte ou retome a mesma reserva.</p></div></div>
+      {pendingNfceDocuments.map(document => <article key={document.id} className="nfce-recovery-item">
+        <span><strong>Venda {document.sale_id.slice(0, 8).toUpperCase()}</strong><small>Série {document.series} • Nº {document.number} • {document.status === 'transmitting' ? 'transmissão sem confirmação' : 'reserva ainda não enviada'} • {new Date(document.created_at).toLocaleString('pt-BR')}</small>
+          {document.sefaz_message && <small>{document.sefaz_message}</small>}
+        </span>
+        <button className="secondary-button" disabled={issuingNfce} onClick={() => void recoverPendingNfce(document)}>
+          {recoveringNfceId === document.id ? 'Consultando...' : document.status === 'pending' ? 'Retomar emissão' : 'Consultar situação'}
+        </button>
+      </article>)}
+    </section>}
+    {loadingPendingNfce && pendingNfceDocuments.length === 0 && <div className="cash-control-warning">Verificando NFC-e pendentes...</div>}
     <div className="pdv-grid">
       <section className="panel pdv-products"><div className="pdv-search"><Search size={16}/><input ref={searchRef} autoFocus value={query} onChange={e => handleSearchChange(e.target.value)} onKeyDown={event => {
         if (event.key === 'Enter') {
@@ -2886,7 +3075,7 @@ function PDV({ onOpenCashRegister }: {
       {payment === 'cash' && <label className="cash-input">Valor recebido<input type="number" min="0" step="0.01" value={received} onChange={e => setReceived(e.target.value)}/><span>Troco: {change.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</span></label>}
       {message && <div className="auth-message">{message}</div>}
       {pendingSaleRequest && <button className="secondary-button" disabled={processing || resolvingSaleRequest} onClick={() => void resolvePendingSaleRequest()}>{resolvingSaleRequest ? 'Consultando tentativa...' : 'Consultar resultado da tentativa pendente'}</button>}
-      <button className="checkout-button" disabled={processing || resolvingSaleRequest || (pendingSaleRequest && !pendingRequestRetryable) || cart.length === 0 || cashSessionStatus !== 'open'} onClick={()=>void finalize()}>{processing ? 'Finalizando...' : 'Finalizar venda'}</button>{lastSaleId && lastSalePayment !== 'FIADO' && <button className="receipt-button" disabled={issuingNfce} onClick={() => void emitNfceForLastSale()}><Receipt size={14}/>{issuingNfce ? 'Emitindo NFC-e...' : 'Emitir NFC-e'}</button>}{lastSaleId && <button className="receipt-button" onClick={printReceipt}><Printer size={14}/> Imprimir comprovante</button>}</section>
+      <button className="checkout-button" disabled={processing || resolvingSaleRequest || (pendingSaleRequest && !pendingRequestRetryable) || cart.length === 0 || cashSessionStatus !== 'open'} onClick={()=>void finalize()}>{processing ? 'Finalizando...' : 'Finalizar venda'}</button>{lastSaleId && lastSalePayment !== 'FIADO' && <button className="receipt-button" disabled={issuingNfce || pendingNfceDocuments.some(document => document.sale_id === lastSaleId)} onClick={() => void emitNfceForLastSale()}><Receipt size={14}/>{pendingNfceDocuments.some(document => document.sale_id === lastSaleId) ? 'NFC-e pendente' : issuingNfce ? 'Emitindo NFC-e...' : 'Emitir NFC-e'}</button>}{lastSaleId && <button className="receipt-button" onClick={printReceipt}><Printer size={14}/> Imprimir comprovante</button>}</section>
     </div>
     <div className="pdv-function-bar" aria-label="Atalhos do PDV">
       <button title="F2 — Seleciona a quantidade do primeiro item" onClick={()=>{firstQuantityRef.current?.focus();firstQuantityRef.current?.select()}}><b>F2</b><span>Alterar quantidade</span></button>
@@ -3179,6 +3368,19 @@ function NfceConfigurationPage({ onOpenTaxReview }: { onOpenTaxReview: () => voi
     setMessage('')
     try {
       if (!company?.cnpj) throw new Error('Configure o CNPJ da empresa antes de testar a NFC-e.')
+      const prepareResponse = await bridgeFetch('/uninfe/prepare', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cnpj: onlyDigits(String(company.cnpj)),
+          uf: issuerUf,
+          environment: cscEnvironment,
+        }),
+      })
+      const prepareResult = await prepareResponse.json()
+      if (!prepareResponse.ok || !prepareResult.success) {
+        throw new Error(prepareResult.error || 'Não foi possível preparar o UniNFe.')
+      }
       const response = await bridgeFetch('/fiscal/nfce/test-connection', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

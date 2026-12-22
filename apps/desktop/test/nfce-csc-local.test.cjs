@@ -18,9 +18,10 @@ test('NFC-e CSC is prepared locally and not sent to Supabase', () => {
   assert.doesNotMatch(main, /supabase\.(?:from|rpc|functions)\([^)]*(?:csc|CSC)/is)
 })
 
-test('NFC-e issuance uses the local A1 and CSC provider', () => {
+test('NFC-e issuance queues through the local UniNFe adapter', () => {
   assert.match(main, /\/fiscal\/nfce\/emit/)
-  assert.match(main, /nfceEmission\.emitNfce/)
+  assert.match(main, /uninfeAdapter\.submitXml/)
+  assert.match(main, /buildUnsignedNfceXml/)
   assert.match(main, /nfce: true/)
   assert.doesNotMatch(main, /CSC preparado localmente, mas emissão NFC-e modelo 65 ainda não está habilitada/)
 })

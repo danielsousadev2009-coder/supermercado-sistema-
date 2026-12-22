@@ -44,7 +44,7 @@ PGRST205 sozinho não prova ausência da tabela.
 - `verify_a1_rpc.sql`: RPCs A1 e sobrecargas com senha.
 - `audit_vault.sql`: contagens agregadas do Vault.
 - `model-report.md`: modelo seguro de relatório.
-- `migration-matrix.md`: matriz das 30 migrations locais.
+- `migration-matrix.md`: matriz das 32 migrations locais e estado do histórico.
 
 ## Aplicação autorizada
 

@@ -2,7 +2,7 @@
 param(
   [string]$InstallerPath,
   [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\SuperMarket-Validation'),
-  [string]$ExpectedInstallerSha256 = 'BC99EB7987D56F46C83F01EF0986C099A98264FBC5B3E6D2000F4B2B08D8702A',
+  [string]$ExpectedInstallerSha256,
   [switch]$SkipInstall
 )
 
@@ -32,13 +32,14 @@ if ($SkipInstall) {
 } else {
   if (-not $InstallerPath) {
     $distDirectory = Join-Path $PSScriptRoot '..\dist'
-    $installer = Get-ChildItem -LiteralPath $distDirectory -Filter 'SuperMarket-*-Setup.exe' -File |
-      Sort-Object LastWriteTime -Descending |
-      Select-Object -First 1
-    if (-not $installer) {
-      throw "Instalador não encontrado em '$distDirectory'. Informe -InstallerPath."
+    $desktopRoot = Split-Path -Parent $PSScriptRoot
+    $desktopPackage = Get-Content -LiteralPath (Join-Path $desktopRoot 'package.json') -Raw |
+      ConvertFrom-Json
+    $currentInstaller = Join-Path $distDirectory "SuperMarket-$($desktopPackage.version)-Setup.exe"
+    if (-not (Test-Path -LiteralPath $currentInstaller -PathType Leaf)) {
+      throw "Instalador da versão $($desktopPackage.version) não encontrado em '$distDirectory'. Execute npm run desktop:build ou informe -InstallerPath."
     }
-    $InstallerPath = $installer.FullName
+    $InstallerPath = $currentInstaller
   }
 
   if (-not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
@@ -51,9 +52,20 @@ if ($SkipInstall) {
   $installerHash = (Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash.ToLowerInvariant()
   $installerSizeBytes = (Get-Item -LiteralPath $InstallerPath).Length
   $installerSignatureStatus = (Get-AuthenticodeSignature -FilePath $InstallerPath).Status.ToString()
-  if ($ExpectedInstallerSha256 -and
-      $installerHash -ne $ExpectedInstallerSha256.Trim().ToLowerInvariant()) {
-    throw "SHA-256 inesperado. Esperado '$ExpectedInstallerSha256'; encontrado '$installerHash'."
+  $expectedHash = $ExpectedInstallerSha256
+  if (-not $expectedHash) {
+    $checksumPath = "$InstallerPath.sha256"
+    if (-not (Test-Path -LiteralPath $checksumPath -PathType Leaf)) {
+      throw "Checksum esperado ausente. Gere '$checksumPath' no build ou informe -ExpectedInstallerSha256 com o digest publicado."
+    }
+    $checksumContents = (Get-Content -LiteralPath $checksumPath -Raw).Trim()
+    $expectedHash = ($checksumContents -split '\s+')[0]
+  }
+  if ($expectedHash -notmatch '^[A-Fa-f0-9]{64}$') {
+    throw 'O SHA-256 esperado deve conter exatamente 64 caracteres hexadecimais.'
+  }
+  if ($installerHash -ne $expectedHash.ToLowerInvariant()) {
+    throw "SHA-256 inesperado. Esperado '$expectedHash'; encontrado '$installerHash'."
   }
   $installArgument = '/D="' + $InstallDir + '"'
   $installerProcess = Start-Process -FilePath $InstallerPath `

@@ -20,11 +20,26 @@ select
       and c.relname = t.table_name
       and c.relkind in ('r', 'p')
   ) as exists_as_relation,
-  has_table_privilege('anon', 'public.' || t.table_name, 'SELECT') as anon_select,
-  has_table_privilege('authenticated', 'public.' || t.table_name, 'SELECT') as authenticated_select,
-  has_table_privilege('authenticated', 'public.' || t.table_name, 'INSERT') as authenticated_insert,
-  has_table_privilege('authenticated', 'public.' || t.table_name, 'UPDATE') as authenticated_update,
-  has_table_privilege('authenticated', 'public.' || t.table_name, 'DELETE') as authenticated_delete
+  case when to_regclass('public.' || t.table_name) is not null
+    then has_table_privilege('anon', to_regclass('public.' || t.table_name)::oid, 'SELECT')
+    else false
+  end as anon_select,
+  case when to_regclass('public.' || t.table_name) is not null
+    then has_table_privilege('authenticated', to_regclass('public.' || t.table_name)::oid, 'SELECT')
+    else false
+  end as authenticated_select,
+  case when to_regclass('public.' || t.table_name) is not null
+    then has_table_privilege('authenticated', to_regclass('public.' || t.table_name)::oid, 'INSERT')
+    else false
+  end as authenticated_insert,
+  case when to_regclass('public.' || t.table_name) is not null
+    then has_table_privilege('authenticated', to_regclass('public.' || t.table_name)::oid, 'UPDATE')
+    else false
+  end as authenticated_update,
+  case when to_regclass('public.' || t.table_name) is not null
+    then has_table_privilege('authenticated', to_regclass('public.' || t.table_name)::oid, 'DELETE')
+    else false
+  end as authenticated_delete
 from (
   values
     ('stores'),
@@ -44,7 +59,8 @@ from (
     ('fiscal_documents'),
     ('fiscal_audit_logs'),
     ('product_nfe_sales_profiles'),
-    ('nfe_sales_profile_history')
+    ('product_nfe_sales_profile_revisions'),
+    ('store_discount_limits')
 ) as t(table_name)
 order by t.table_name;
 
@@ -62,9 +78,44 @@ where n.nspname = 'public'
     'sale_items','customers','accounts_payable','accounts_receivable',
     'cash_register_sessions','cash_register_movements','sale_idempotency_requests',
     'fiscal_configurations','fiscal_documents','fiscal_audit_logs',
-    'product_nfe_sales_profiles','nfe_sales_profile_history'
+    'product_nfe_sales_profiles','product_nfe_sales_profile_revisions',
+    'store_discount_limits'
   )
 order by c.relname;
+
+\echo '=== COLUNAS DE TABELAS PUBLICAS ==='
+select table_name,
+       ordinal_position,
+       column_name,
+       data_type,
+       is_nullable,
+       column_default
+from information_schema.columns
+where table_schema = 'public'
+  and table_name in (
+    'fiscal_configurations',
+    'fiscal_documents',
+    'product_nfe_sales_profiles',
+    'product_nfe_sales_profile_revisions',
+    'store_discount_limits',
+    'sale_idempotency_requests'
+  )
+order by table_name, ordinal_position;
+
+\echo '=== HISTORICO DE MIGRATIONS ==='
+select to_regclass('supabase_migrations.schema_migrations') is not null
+       as schema_migrations_table_exists;
+
+select table_schema, table_name, column_name, data_type
+from information_schema.columns
+where table_schema = 'supabase_migrations'
+  and table_name = 'schema_migrations'
+order by ordinal_position;
+
+\echo '=== BUCKETS STORAGE ==='
+select id, name, public, file_size_limit, allowed_mime_types
+from storage.buckets
+order by id;
 
 \echo '=== POLICIES ==='
 select schemaname,
