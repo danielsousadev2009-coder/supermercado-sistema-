@@ -3,10 +3,10 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 
-const main = fs.readFileSync(
-  path.resolve(__dirname, '../src/main.cjs'),
-  'utf8',
-)
+const main = [
+  '../src/main.cjs',
+  '../src/bridge-server.cjs',
+].map(file => fs.readFileSync(path.resolve(__dirname, file), 'utf8')).join('\n')
 
 test('NFC-e CSC is prepared locally and not sent to Supabase', () => {
   assert.match(main, /localNfceCscPath/)

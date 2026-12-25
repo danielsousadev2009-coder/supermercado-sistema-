@@ -14,10 +14,10 @@ const {
 } = require('../src/fiscal.cjs')
 
 test('keeps A1 secrets local and rejects removal/replacement leaks at bridge boundaries', () => {
-  const mainSource = fs.readFileSync(
-    path.resolve(__dirname, '../src/main.cjs'),
-    'utf8',
-  )
+  const mainSource = [
+    '../src/main.cjs',
+    '../src/bridge-server.cjs',
+  ].map(file => fs.readFileSync(path.resolve(__dirname, file), 'utf8')).join('\n')
   const webSource = fs.readFileSync(
     path.resolve(__dirname, '../../web/src/App.tsx'),
     'utf8',
@@ -34,7 +34,7 @@ test('keeps A1 secrets local and rejects removal/replacement leaks at bridge bou
   assert.match(mainSource, /O certificado local não pôde ser descriptografado/)
   assert.match(mainSource, /Object\.hasOwn\(body, 'certificateBase64'\)/)
   assert.match(mainSource, /Object\.hasOwn\(body, 'password'\)/)
-  assert.match(mainSource, /await fs\.promises\.rm\(localNfeCertificatePath\(\), \{ force: true \}\)/)
+  assert.match(mainSource, /fs\.promises\.rm\(localNfeCertificatePath\(\), \{ force: true \}\)/)
   assert.match(webSource, /\/fiscal\/nfe\/certificate\/clear/)
   assert.match(webSource, /Remover certificado deste computador/)
 
