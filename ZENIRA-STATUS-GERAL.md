@@ -24,7 +24,7 @@ autenticado permanecem **NÃO VERIFICADAS**.
 
 - Frontend web: `apps/web/src`
 - Electron: `apps/desktop/src`, entrada `apps/desktop/src/main.cjs`
-- Local bridge opcional: `apps/local-bridge/src`
+- Local bridge opcional: `apps/local-bridge/src` *(removido na Fase 0, 25/12/2026 — o bridge é o embutido no desktop; ver README)*
 - Pacotes locais: `packages/`
 - Migrations: `supabase/migrations/`
 - Verificadores SQL: `supabase/verification/`

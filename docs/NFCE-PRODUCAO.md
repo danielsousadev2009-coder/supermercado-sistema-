@@ -23,7 +23,7 @@ durante o desenvolvimento.**
 - Consulta por chave de acesso para documentos pendentes.
 - Endpoints do bridge desktop: `POST /fiscal/nfce/status`,
   `POST /fiscal/nfce/authorize`, `POST /fiscal/nfce/consult`, além dos de CSC
-  já existentes. O bridge legado (`apps/local-bridge`) continua sem emissão
+  já existentes. O bridge legado foi removido na Fase 0 e nunca teve emissão
   fiscal — NFC-e exige o SuperMarket Desktop.
 - Tela fiscal web: ambiente, série/próximo número, natureza da operação,
   CPF/CNPJ opcional do consumidor, teste de conexão, habilitação/bloqueio,

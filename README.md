@@ -57,11 +57,12 @@ Leitor, impressora e balança são preparados sem afirmar conexão física.
 São necessários modelos, drivers, portas COM/protocolo e testes na loja para concluir
 a integração real. Não configure a gaveta; este projeto não utiliza gaveta.
 
-## Local Bridge
+## Bridge local (desktop)
 
-```bash
-npm install --workspace=apps/local-bridge
-npm run bridge
-```
-
-O bridge inicial atende `http://127.0.0.1:8847/health`. Os drivers físicos ainda dependem dos modelos e protocolos dos equipamentos.
+O bridge local é embutido no aplicativo desktop (Electron) e atende em
+`127.0.0.1:8847-8849` com autenticação por token — impressão e fiscal só
+funcionam dentro da janela do aplicativo, não no navegador puro. O antigo
+bridge legado (`apps/local-bridge`) e o `Instalar-SuperMarket.cmd` foram
+removidos na Fase 0; máquinas que ainda os tenham instalados devem rodar
+`scripts/windows/remover-bridge-legado.ps1`. Os drivers físicos ainda
+dependem dos modelos e protocolos dos equipamentos.
