@@ -4,9 +4,21 @@ Sistema de gestão de supermercado com React, TypeScript, Vite e Supabase.
 
 ## Executar o frontend
 
+Requer Node 24 (ver `.nvmrc`; faixa suportada em `engines` no `package.json` raiz).
+Instale sempre na raiz do repositório — é um monorepo npm workspaces e o único
+lockfile válido é o da raiz.
+
 ```bash
 npm install
 npm run web:dev
+```
+
+## Testes
+
+```bash
+npm test          # desktop + web + rimraf-compat
+npm run typecheck # tsc do frontend
+npm run lint      # oxlint do frontend
 ```
 
 A interface fica disponível em `http://localhost:5173`.

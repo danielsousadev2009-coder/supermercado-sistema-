@@ -8,7 +8,8 @@
   "type": "commonjs",
   "scripts": {
     "dev": "electron .",
-    "build": "electron-builder --win nsis"
+    "build": "electron-builder --win nsis",
+    "test": "node --test \"test/*.test.cjs\""
   },
   "dependencies": {
     "@adatechnology/fiscal-provider": "^0.11.0",

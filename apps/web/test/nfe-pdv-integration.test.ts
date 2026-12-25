@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 
-const appPath = path.resolve(process.cwd(), 'apps/web/src/App.tsx')
+const appPath = path.resolve(import.meta.dirname, '../src/App.tsx')
 const app = fs.readFileSync(appPath, 'utf8')
 
 test('PDV passes concluded sale and identified recipient to fiscal homologation', () => {

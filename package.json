@@ -35,6 +35,15 @@
     "bridge:install": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File apps/local-bridge/windows/install-startup.ps1",
     "bridge:uninstall": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File apps/local-bridge/windows/uninstall-startup.ps1",
     "desktop:dev": "npm run dev --workspace=apps/desktop",
-    "desktop:build": "npm run build --workspace=apps/web && npm run build --workspace=apps/desktop"
+    "desktop:build": "npm run build --workspace=apps/web && npm run build --workspace=apps/desktop",
+    "test:desktop": "node --test \"apps/desktop/test/*.test.cjs\"",
+    "test:web": "node --test \"apps/web/test/*.test.ts\"",
+    "test:rimraf": "node --test \"packages/rimraf-compat/test/*.test.cjs\"",
+    "test": "node --test \"apps/desktop/test/*.test.cjs\" \"apps/web/test/*.test.ts\" \"packages/rimraf-compat/test/*.test.cjs\"",
+    "typecheck": "tsc -b apps/web",
+    "lint": "npm run lint --workspace=apps/web"
+  },
+  "engines": {
+    "node": ">=22.18.0 <25"
   }
 }

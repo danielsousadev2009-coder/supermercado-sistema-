@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 const app = fs.readFileSync(
-  path.resolve(process.cwd(), 'apps/web/src/App.tsx'),
+  path.resolve(import.meta.dirname, '../src/App.tsx'),
   'utf8',
 )
 
