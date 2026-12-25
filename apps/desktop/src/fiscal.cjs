@@ -10,6 +10,7 @@ const {
 } = require('@adatechnology/fiscal-provider')
 const {
   DefaultXmlBuilder,
+  GerarCupomUseCase,
   NFeCore,
   NodeHttpSefazTransport,
   verificarAssinatura,
@@ -26,6 +27,44 @@ const NFE_MA_HOMOLOGATION_STATUS_ENDPOINT = getSefazUrl(
   'NFeStatusServico',
 )
 const NFE_AUTHORIZATION_STATUSES = new Set(['100', '150'])
+// Denegação: documento denegado pela SEFAZ (numeração consumida, sem retransmissão).
+const NFCE_DENIAL_STATUSES = new Set(['110', '301', '302', '303'])
+const FISCAL_ENVIRONMENTS = new Set(['homologacao', 'producao'])
+const UF_IBGE_CODES = {
+  RO: '11', AC: '12', AM: '13', RR: '14', PA: '15', AP: '16', TO: '17',
+  MA: '21', PI: '22', CE: '23', RN: '24', PB: '25', PE: '26', AL: '27',
+  SE: '28', BA: '29', MG: '31', ES: '32', RJ: '33', SP: '35', PR: '41',
+  SC: '42', RS: '43', MS: '50', MT: '51', GO: '52', DF: '53',
+}
+
+function normalizeFiscalEnvironment(value) {
+  const environment = String(value || '').trim().toLowerCase()
+  return FISCAL_ENVIRONMENTS.has(environment) ? environment : null
+}
+
+function tpAmbForEnvironment(environment) {
+  return environment === 'producao' ? 1 : 2
+}
+
+function normalizeUf(value, fallback = 'MA') {
+  const uf = String(value || fallback || '').trim().toUpperCase()
+  return Object.hasOwn(UF_IBGE_CODES, uf) ? uf : null
+}
+
+// Trava de produção: produção nunca é padrão silencioso. Exige ambiente
+// explícito 'producao' E confirmação explícita na requisição.
+function productionGateError(environment, productionConfirmed) {
+  if (environment === 'producao' && productionConfirmed !== true) {
+    return 'Emissão em produção exige confirmação explícita (productionConfirmed). Nenhuma nota foi transmitida.'
+  }
+  return null
+}
+
+function extractQrCodeFromSignedXml(signedXml) {
+  const match = /<qrCode>\s*(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?\s*<\/qrCode>/
+    .exec(String(signedXml || ''))
+  return match?.[1]?.trim() || null
+}
 
 function isNfeAuthorizationStatus(status) {
   return NFE_AUTHORIZATION_STATUSES.has(String(status || ''))
@@ -171,12 +210,16 @@ function validateSefazAuthorizationResult({
   protocol,
   sefazStatus,
   environment = 'homologacao',
+  model = '55',
   issuerCnpj,
   series,
   number,
 }) {
   const fail = error => ({ valid: false, error })
-  if (environment !== 'homologacao') return fail('A autorização não está no ambiente de homologação.')
+  const normalizedEnvironment = normalizeFiscalEnvironment(environment)
+  if (!normalizedEnvironment) return fail('Ambiente fiscal inválido na autorização.')
+  if (!['55', '65'].includes(String(model))) return fail('Modelo fiscal inválido na autorização.')
+  const expectedTpAmb = String(tpAmbForEnvironment(normalizedEnvironment))
   if (!/^\d{44}$/.test(String(accessKey || '')) || !validNfeAccessKeyCheckDigit(accessKey)) {
     return fail('A chave de acesso NF-e é inválida.')
   }
@@ -222,7 +265,7 @@ function validateSefazAuthorizationResult({
   const signedSeries = Number(xmlValue(identificationXml, 'serie'))
   const signedNumber = Number(xmlValue(identificationXml, 'nNF'))
   const expectedCnpj = String(issuerCnpj || keyCnpj).replace(/\D/g, '')
-  if (signedId !== accessKey || keyModel !== '55' || keyCnpj !== expectedCnpj ||
+  if (signedId !== accessKey || keyModel !== String(model) || keyCnpj !== expectedCnpj ||
       signedCnpj !== expectedCnpj || signature.certificado.documento.replace(/\D/g, '') !== expectedCnpj) {
     return fail('A chave, o XML assinado e o CNPJ do emitente não correspondem.')
   }
@@ -231,10 +274,10 @@ function validateSefazAuthorizationResult({
       (number !== undefined && Number(number) !== signedNumber)) {
     return fail('A série ou o número da NF-e não correspondem à numeração reservada.')
   }
-  if (xmlValue(identificationXml, 'tpAmb') !== '2' ||
-      xmlValue(protocolInfo, 'tpAmb') !== '2' ||
-      xmlValue(identificationXml, 'mod') !== '55') {
-    return fail('A NF-e ou o protocolo não pertencem ao ambiente de homologação modelo 55.')
+  if (xmlValue(identificationXml, 'tpAmb') !== expectedTpAmb ||
+      xmlValue(protocolInfo, 'tpAmb') !== expectedTpAmb ||
+      xmlValue(identificationXml, 'mod') !== String(model)) {
+    return fail(`O documento ou o protocolo não pertencem ao ambiente ${normalizedEnvironment} modelo ${model}.`)
   }
   if (xmlValue(protocolInfo, 'chNFe') !== accessKey ||
       xmlValue(protocolInfo, 'nProt') !== String(protocol) ||
@@ -358,8 +401,10 @@ function resolveNfeReceiptResult(
   }
 }
 
-function createNfeAuthorizationAttestation({
+function createFiscalAuthorizationAttestation({
   documentId,
+  documentType = 'nfe',
+  environment = 'homologacao',
   accessKey,
   protocol,
   sefazStatus,
@@ -367,28 +412,58 @@ function createNfeAuthorizationAttestation({
   signedXml,
   authorizedXml,
   danfe,
+  qrCode = null,
   privateKeyPem,
 }) {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(documentId || ''))) {
-    throw new Error('Documento reservado inválido para atestar autorização NF-e.')
+    throw new Error('Documento reservado inválido para atestar autorização fiscal.')
   }
-  const payload = {
-    version: 1,
-    documentId,
-    environment: 'homologacao',
-    accessKey,
-    protocol,
-    sefazStatus,
-    authorizedAt: authorizedAt || null,
-    signedXml,
-    authorizedXml,
-    danfeSha256: createHash('sha256').update(danfe).digest('hex'),
+  const normalizedEnvironment = normalizeFiscalEnvironment(environment)
+  if (!normalizedEnvironment || !['nfe', 'nfce'].includes(documentType)) {
+    throw new Error('Tipo de documento ou ambiente inválido para atestar autorização fiscal.')
   }
+  // Versão 1 mantém o formato histórico da NF-e em homologação; a versão 2
+  // carrega tipo de documento, ambiente e QR Code (NFC-e).
+  const payload = documentType === 'nfe' && normalizedEnvironment === 'homologacao'
+    ? {
+      version: 1,
+      documentId,
+      environment: 'homologacao',
+      accessKey,
+      protocol,
+      sefazStatus,
+      authorizedAt: authorizedAt || null,
+      signedXml,
+      authorizedXml,
+      danfeSha256: createHash('sha256').update(danfe).digest('hex'),
+    }
+    : {
+      version: 2,
+      documentId,
+      documentType,
+      environment: normalizedEnvironment,
+      accessKey,
+      protocol,
+      sefazStatus,
+      authorizedAt: authorizedAt || null,
+      signedXml,
+      authorizedXml,
+      danfeSha256: createHash('sha256').update(danfe).digest('hex'),
+      qrCode: qrCode || null,
+    }
   const digest = forge.md.sha256.create()
   digest.update(JSON.stringify(payload), 'utf8')
   const privateKey = forge.pki.privateKeyFromPem(privateKeyPem)
   const signature = forge.util.encode64(privateKey.sign(digest))
   return { payload, signature }
+}
+
+function createNfeAuthorizationAttestation(input) {
+  return createFiscalAuthorizationAttestation({
+    ...input,
+    documentType: 'nfe',
+    environment: 'homologacao',
+  })
 }
 
 function privateKeyFromPfx(certificateBase64, password) {
@@ -456,17 +531,6 @@ function validateCertificateMetadata(certificateBuffer) {
       reason: 'Validação completa exige senha e biblioteca P12',
       details: error.message,
     }
-  }
-}
-
-function buildNfceXmlPlaceholder(sale) {
-  if (!sale || !Array.isArray(sale.items)) {
-    throw new Error('Venda inválida')
-  }
-  return {
-    status: 'pending',
-    xml: null,
-    reason: 'XML não autorizado: certificado, CSC e homologação obrigatórios',
   }
 }
 
@@ -1311,9 +1375,774 @@ async function testNfeHomologationConnection({ certificadoBase64, certificadoSen
   }
 }
 
+// ---------------------------------------------------------------------------
+// NFC-e modelo 65
+// ---------------------------------------------------------------------------
+
+function validateNfceConnectionRequest(body) {
+  const input = body && typeof body === 'object' && !Array.isArray(body) ? body : {}
+  const cnpj = String(input.cnpj || '').replace(/\D/g, '')
+  const environment = normalizeFiscalEnvironment(input.environment)
+  if (!environment) {
+    return { valid: false, error: 'Informe o ambiente da NFC-e: homologacao ou producao.' }
+  }
+  const gate = productionGateError(environment, input.productionConfirmed)
+  if (gate) return { valid: false, error: gate }
+  const uf = normalizeUf(input.uf)
+  if (!uf) return { valid: false, error: 'Informe uma UF válida para a conexão NFC-e.' }
+  if (!isCnpjValid(cnpj)) {
+    return { valid: false, error: 'Informe um CNPJ válido para conferir o certificado local.' }
+  }
+  return { valid: true, cnpj, uf, environment }
+}
+
+const NFCE_PAYMENT_CODES = {
+  cash: { formaPagamento: '01' },
+  credit: { formaPagamento: '03' },
+  debit: { formaPagamento: '04' },
+  // Fiado da loja: crédito loja, pagamento a prazo.
+  store_credit: { formaPagamento: '05', indicadorPagamento: 1 },
+  pix: { formaPagamento: '17' },
+  transfer: { formaPagamento: '18' },
+  other: { formaPagamento: '99', descricao: 'Outros' },
+}
+
+function buildNfcePayload(input) {
+  const missing = []
+  const sale = objectValue(input?.sale) || {}
+  const company = objectValue(input?.company) || {}
+  const configuration = objectValue(input?.configuration) || {}
+  const recipient = objectValue(input?.recipient) || {}
+  const items = Array.isArray(sale.items) ? sale.items : []
+  const payments = Array.isArray(sale.payments) ? sale.payments : []
+  const issuerCnpj = String(company.cnpj || '').replace(/\D/g, '')
+  const recipientDocument = String(recipient.document || '').replace(/\D/g, '')
+  const environment = normalizeFiscalEnvironment(configuration.environment)
+  const uf = normalizeUf(configuration.uf || company.uf)
+  const crt = Number(configuration.crt)
+  const series = Number(configuration.series)
+  const number = Number(configuration.number)
+  const municipalityCode = String(company.municipalityCode || '')
+  const totalItems = items.reduce((sum, item) => sum + Number(item.total || 0), 0)
+  const discount = Number(sale.discount || 0)
+  const saleTotal = Number(sale.total)
+  const troco = roundMoney(Number(configuration.troco ?? sale.troco ?? sale.change ?? 0))
+  const paymentTotal = payments.reduce((sum, payment) => sum + Number(payment.amount || 0), 0)
+
+  if (!environment) missing.push('ambiente homologacao ou producao')
+  const gate = environment
+    ? productionGateError(environment, configuration.productionConfirmed)
+    : null
+  if (gate) missing.push('confirmação explícita de produção')
+  if (!uf) missing.push('UF válida do emitente')
+  if (!isCnpjValid(issuerCnpj)) missing.push('CNPJ válido do emitente')
+  if (!company.legalName) missing.push('razão social do emitente')
+  if (!company.stateRegistration) missing.push('inscrição estadual do emitente')
+  if (!company.street || !company.number || !company.neighborhood || !company.city) {
+    missing.push('endereço completo do emitente')
+  }
+  if (!/^\d{8}$/.test(String(company.postalCode || '').replace(/\D/g, ''))) {
+    missing.push('CEP do emitente')
+  }
+  if (!/^\d{7}$/.test(municipalityCode)) missing.push('código IBGE do município do emitente')
+  if (uf && municipalityCode.slice(0, 2) !== UF_IBGE_CODES[uf]) {
+    missing.push('código IBGE do município incompatível com a UF do emitente')
+  }
+  if (![1, 2, 3].includes(crt)) missing.push('CRT NFC-e')
+  if (!Number.isInteger(series) || series < 1 || series > 999) missing.push('série NFC-e')
+  if (!Number.isInteger(number) || number < 1) missing.push('número NFC-e')
+  if (!sale.number || !items.length) missing.push('itens de uma venda concluída')
+  // Destinatário é opcional na NFC-e; se informado, só o documento (sem endereço).
+  if (recipientDocument) {
+    if (recipientDocument.length === 11 && !isCpfValid(recipientDocument)) {
+      missing.push('CPF válido do consumidor')
+    } else if (recipientDocument.length === 14 && !isCnpjValid(recipientDocument)) {
+      missing.push('CNPJ válido do consumidor')
+    } else if (![11, 14].includes(recipientDocument.length)) {
+      missing.push('CPF/CNPJ válido do consumidor')
+    }
+  }
+  if (!payments.length) missing.push('formas de pagamento da venda')
+  if (!Number.isFinite(troco) || troco < 0) missing.push('troco válido')
+  if (!Number.isFinite(saleTotal) || !Number.isFinite(discount) ||
+      Math.abs(roundMoney(totalItems - discount) - roundMoney(saleTotal)) > 0.01) {
+    missing.push('totais da venda inconsistentes')
+  }
+  if (Math.abs(roundMoney(paymentTotal - troco) - roundMoney(saleTotal)) > 0.01) {
+    missing.push('pagamentos da venda (descontado o troco) não correspondem ao total')
+  }
+
+  const products = []
+  let discountAllocated = 0
+  items.forEach((item, index) => {
+    const lineDiscount = index === items.length - 1
+      ? roundMoney(discount - discountAllocated)
+      : roundMoney(totalItems ? discount * Number(item.total) / totalItems : 0)
+    discountAllocated = roundMoney(discountAllocated + lineDiscount)
+    const built = buildNfeProductFromSaleItem(item, index, lineDiscount, crt, false)
+    missing.push(...built.missing)
+    if (built.product) {
+      if (!String(built.product.cfop).startsWith('5')) {
+        missing.push(`${item.name}: CFOP de operação interna (5xxx) para NFC-e`)
+      }
+      // ICMSUFDest não se aplica à NFC-e (operação interna com consumidor final).
+      delete built.product.icmsUfDest
+      products.push(built.product)
+    }
+  })
+
+  const formasPagamento = payments.map(payment => {
+    const mapped = NFCE_PAYMENT_CODES[payment.method]
+    if (!mapped) {
+      missing.push(`forma de pagamento não mapeada: ${String(payment.method)}`)
+      return null
+    }
+    return { ...mapped, valor: Number(payment.amount) }
+  }).filter(Boolean)
+
+  if (missing.length) return { valid: false, missing: [...new Set(missing)] }
+
+  const homologationRecipientName =
+    'NF-E EMITIDA EM AMBIENTE DE HOMOLOGACAO - SEM VALOR FISCAL'
+  let destinatario
+  if (recipientDocument) {
+    destinatario = {
+      ...(recipientDocument.length === 11
+        ? { cpf: recipientDocument }
+        : { cnpj: recipientDocument }),
+      nome: environment === 'homologacao'
+        ? homologationRecipientName
+        : String(recipient.name || 'CONSUMIDOR'),
+      indicadorIE: 9,
+    }
+  } else if (environment === 'homologacao') {
+    // Em homologação a SEFAZ exige o nome padrão quando há destinatário;
+    // sem CPF identificado, identifica-se apenas com esse nome.
+    destinatario = { nome: homologationRecipientName, indicadorIE: 9 }
+  }
+
+  return {
+    valid: true,
+    cnpj: issuerCnpj,
+    uf,
+    environment,
+    serie: series,
+    numero: number,
+    nfce: {
+      identificacao: {
+        naturezaOperacao: String(configuration.naturezaOperacao || 'VENDA AO CONSUMIDOR'),
+        tipoOperacao: 1,
+        destinoOperacao: 1,
+        finalidade: 1,
+        consumidorFinal: 1,
+        presencaComprador: 1,
+        uf,
+        municipio: municipalityCode,
+        serie: series,
+        numero: number,
+        dataEmissao: new Date(),
+        tipoEmissao: 1,
+        tipoImpressao: 4,
+        ambiente: tpAmbForEnvironment(environment),
+        modelo: '65',
+      },
+      emitente: {
+        cnpj: issuerCnpj,
+        razaoSocial: String(company.legalName),
+        inscricaoEstadual: String(company.stateRegistration),
+        regimeTributario: crt,
+        endereco: {
+          logradouro: String(company.street),
+          numero: String(company.number),
+          bairro: String(company.neighborhood),
+          codigoMunicipio: municipalityCode,
+          municipio: String(company.city),
+          uf,
+          cep: String(company.postalCode || '').replace(/\D/g, ''),
+        },
+      },
+      ...(destinatario ? { destinatario } : {}),
+      produtos: products,
+      transporte: { modalidadeFrete: 9 },
+      pagamento: {
+        pagamentos: formasPagamento,
+        ...(troco > 0 ? { troco } : {}),
+      },
+      informacoesComplementares: `Venda ${String(sale.number)}.`,
+    },
+  }
+}
+
+function validateNfceRequest(body) {
+  const input = body && typeof body === 'object' && !Array.isArray(body) ? body : {}
+  const nfce = input.nfce && typeof input.nfce === 'object' && !Array.isArray(input.nfce)
+    ? input.nfce
+    : {}
+  const identification = nfce.identificacao || {}
+  const issuer = nfce.emitente || {}
+  const environment = normalizeFiscalEnvironment(input.environment)
+  const missing = []
+
+  if (!environment) missing.push('ambiente homologacao ou producao')
+  const gate = environment
+    ? productionGateError(environment, input.productionConfirmed)
+    : null
+  if (gate) missing.push('confirmação explícita de produção')
+  if (identification.modelo !== '65') missing.push('identificacao.modelo 65')
+  if (environment && Number(identification.ambiente) !== tpAmbForEnvironment(environment)) {
+    missing.push(`identificacao.ambiente ${tpAmbForEnvironment(environment)}`)
+  }
+  if (Number(identification.tipoImpressao) !== 4) missing.push('identificacao.tipoImpressao 4 (DANFE NFC-e)')
+  if (Number(identification.presencaComprador) !== 1) missing.push('identificacao.presencaComprador 1')
+  if (Number(identification.consumidorFinal) !== 1) missing.push('identificacao.consumidorFinal 1')
+  if (Number(identification.destinoOperacao) !== 1) missing.push('identificacao.destinoOperacao 1')
+  if (!Number.isInteger(Number(identification.serie)) || Number(identification.serie) < 1) {
+    missing.push('identificacao.serie')
+  }
+  if (!Number.isInteger(Number(identification.numero)) || Number(identification.numero) < 1) {
+    missing.push('identificacao.numero')
+  }
+  if (!identification.naturezaOperacao) missing.push('identificacao.naturezaOperacao')
+  const uf = normalizeUf(identification.uf, null)
+  if (!uf) missing.push('identificacao.uf válida')
+  if (!issuer.cnpj || !issuer.regimeTributario || !issuer.endereco) {
+    missing.push('emitente CNPJ, regime tributario e endereco')
+  }
+  if (issuer.cnpj && !isCnpjValid(String(issuer.cnpj).replace(/\D/g, ''))) {
+    missing.push('emitente.cnpj valido')
+  }
+  if (uf && issuer.endereco?.uf && normalizeUf(issuer.endereco.uf, null) !== uf) {
+    missing.push('UF do emitente igual à UF da operação')
+  }
+  if (!Array.isArray(nfce.produtos) || nfce.produtos.length === 0) {
+    missing.push('produtos')
+  } else {
+    nfce.produtos.forEach((product, index) => {
+      const label = `produtos[${index + 1}]`
+      if (!/^\d{8}$/.test(String(product.ncm || ''))) missing.push(`${label}.ncm`)
+      if (!/^5\d{3}$/.test(String(product.cfop || ''))) missing.push(`${label}.cfop interno 5xxx`)
+      if (!Number.isInteger(Number(product.icms?.origem)) || Number(product.icms?.origem) < 0 ||
+          Number(product.icms?.origem) > 8) {
+        missing.push(`${label}.icms.origem`)
+      }
+      if (!product.icms?.cst && !product.icms?.csosn) missing.push(`${label}.icms.cst ou csosn`)
+      if (!product.pis?.cst) missing.push(`${label}.pis.cst`)
+      if (!product.cofins?.cst) missing.push(`${label}.cofins.cst`)
+    })
+  }
+  if (!Array.isArray(nfce.pagamento?.pagamentos) || nfce.pagamento.pagamentos.length === 0) {
+    missing.push('pagamento.pagamentos')
+  }
+
+  if (missing.length) {
+    return { valid: false, error: 'Dados fiscais da NFC-e incompletos.', missing }
+  }
+  if (Number(issuer.regimeTributario) !== Number(input.crt)) {
+    return {
+      valid: false,
+      error: 'O regime tributario do XML diverge do CRT salvo na configuracao fiscal.',
+    }
+  }
+  try {
+    new DefaultXmlBuilder().build(nfce)
+  } catch (error) {
+    return {
+      valid: false,
+      error: error instanceof Error ? error.message : 'Dados fiscais invalidos para gerar NFC-e.',
+    }
+  }
+  return {
+    valid: true,
+    nfce,
+    environment,
+    uf,
+    cnpj: String(issuer.cnpj).replace(/\D/g, ''),
+    serie: Number(identification.serie),
+    numero: Number(identification.numero),
+  }
+}
+
+function validateNfceAuthorizationResult(result, { issuerCnpj, series, number, environment } = {}) {
+  if (!isNfeAuthorizationStatus(result?.codigoStatus)) {
+    return {
+      valid: false,
+      error: 'A SEFAZ não retornou um cStat de autorização NFC-e conhecido.',
+    }
+  }
+  return validateSefazAuthorizationResult({
+    signedXml: result.xmlAssinado,
+    authorizedXml: result.xmlProtocolado,
+    accessKey: result.chaveAcesso,
+    protocol: result.protocolo,
+    sefazStatus: result.codigoStatus,
+    environment,
+    model: '65',
+    issuerCnpj,
+    series,
+    number,
+  })
+}
+
+function createNfceProvider({
+  certificadoBase64,
+  certificadoSenha,
+  environment,
+  uf,
+  cscId,
+  csc,
+  transport,
+}) {
+  return NFeCore.create({
+    pfx: Buffer.from(certificadoBase64, 'base64'),
+    senha: certificadoSenha,
+    certificate: createForgeNfeCertificateProvider(certificadoBase64, certificadoSenha),
+    ambiente: environment,
+    uf,
+    sincrono: true,
+    cIdToken: String(cscId),
+    csc,
+    qrCodeVersao: 2,
+    transport: transport || createVerifiedSefazTransport(),
+  })
+}
+
+function assertLocalCertificateForIssuer(certificadoBase64, certificadoSenha, cnpj, validateCertificateFn) {
+  const certificate = (validateCertificateFn || validateCertificate)(
+    certificadoBase64,
+    certificadoSenha,
+  )
+  if (!certificate.valid || !certificate.hasCnpj || !certificate.hasClientAuth) {
+    throw new Error('Certificado A1 inválido, sem CNPJ ou sem autenticação TLS de cliente.')
+  }
+  const certificateCnpj = String(certificate.cnpj || '').replace(/\D/g, '')
+  if (!/^\d{14}$/.test(certificateCnpj) ||
+      certificateCnpj !== String(cnpj || '').replace(/\D/g, '')) {
+    throw new Error('O CNPJ do certificado não corresponde ao emitente da NFC-e.')
+  }
+  return certificateCnpj
+}
+
+async function testNfceConnection({
+  certificadoBase64,
+  certificadoSenha,
+  cnpj,
+  uf = 'MA',
+  environment,
+  productionConfirmed,
+  deps = {},
+}) {
+  const normalizedEnvironment = normalizeFiscalEnvironment(environment)
+  if (!normalizedEnvironment) throw new Error('Informe o ambiente da NFC-e: homologacao ou producao.')
+  const gate = productionGateError(normalizedEnvironment, productionConfirmed)
+  if (gate) throw new Error(gate)
+  const normalizedUf = normalizeUf(uf)
+  if (!normalizedUf) throw new Error('Informe uma UF válida para a conexão NFC-e.')
+  assertLocalCertificateForIssuer(
+    certificadoBase64, certificadoSenha, cnpj, deps.validateCertificateFn,
+  )
+  const provider = deps.providerFactory
+    ? deps.providerFactory({ environment: normalizedEnvironment, uf: normalizedUf })
+    : createNfceProvider({
+      certificadoBase64,
+      certificadoSenha,
+      environment: normalizedEnvironment,
+      uf: normalizedUf,
+      cscId: deps.cscId || '1',
+      csc: deps.csc || 'status-only',
+    })
+  const result = await provider.statusServico({ modelo: '65' })
+  let endpoint = null
+  try {
+    endpoint = getSefazUrl(normalizedUf, normalizedEnvironment, 'NFCeStatusServico')
+  } catch {
+    endpoint = null
+  }
+  return {
+    success: isNfeStatusServiceAvailable(result),
+    status: result.cStat,
+    message: result.xMotivo,
+    model: '65',
+    environment: normalizedEnvironment,
+    uf: normalizedUf,
+    endpoint,
+  }
+}
+
+async function emitNfce({
+  nfce,
+  documentId,
+  environment,
+  productionConfirmed,
+  uf,
+  cscId,
+  csc,
+  certificadoBase64,
+  certificadoSenha,
+  cnpj,
+  deps = {},
+}) {
+  const normalizedEnvironment = normalizeFiscalEnvironment(environment)
+  if (!normalizedEnvironment) throw new Error('Informe o ambiente da NFC-e: homologacao ou producao.')
+  const gate = productionGateError(normalizedEnvironment, productionConfirmed)
+  if (gate) throw new Error(gate)
+  const normalizedUf = normalizeUf(uf || nfce?.identificacao?.uf)
+  if (!normalizedUf) throw new Error('Informe uma UF válida para a emissão NFC-e.')
+  if (!nfce || !certificadoBase64 || !certificadoSenha) {
+    throw new Error('NFC-e exige XML de venda e certificado A1 configurado localmente.')
+  }
+  if (!/^\d+$/.test(String(cscId || '').trim()) ||
+      typeof csc !== 'string' || csc.trim().length < 8) {
+    throw new Error('Configure o CSC e o identificador do CSC neste computador antes de emitir NFC-e.')
+  }
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(documentId || ''))) {
+    throw new Error('Reserve uma numeração NFC-e antes de transmitir.')
+  }
+  const certificateCnpj = assertLocalCertificateForIssuer(
+    certificadoBase64, certificadoSenha, cnpj, deps.validateCertificateFn,
+  )
+
+  const xml = new DefaultXmlBuilder().build(nfce)
+  let signedXml = ''
+  let provider
+  if (deps.providerFactory) {
+    provider = deps.providerFactory({
+      environment: normalizedEnvironment,
+      uf: normalizedUf,
+      cscId,
+      csc,
+    })
+  } else {
+    const transport = createVerifiedSefazTransport()
+    const send = transport.send.bind(transport)
+    transport.send = async request => {
+      const match = request.xml.match(/<NFe\b[\s\S]*?<\/NFe>/)
+      if (!match) {
+        throw new Error('Não foi possível identificar o XML NFC-e assinado antes da transmissão.')
+      }
+      signedXml = match[0]
+      const verify = deps.verifySignedXmlFn ||
+        (input => nfeSignatureDiagnostic.verifyNfeSignatureDiagnostic(input))
+      const signedVerification = await verify({
+        signedXml,
+        expectedCnpj: certificateCnpj,
+        expectedEnvironment: normalizedEnvironment,
+        expectedModel: '65',
+        expectedUfCode: UF_IBGE_CODES[normalizedUf],
+        expectedSeries: nfce.identificacao.serie,
+        expectedNumber: nfce.identificacao.numero,
+      })
+      if (!signedVerification.valid) {
+        throw new Error(`XML NFC-e bloqueado antes da transmissão: ${signedVerification.error}`)
+      }
+      if (!extractQrCodeFromSignedXml(signedXml)) {
+        throw new Error('XML NFC-e bloqueado antes da transmissão: QR Code (infNFeSupl) ausente.')
+      }
+      return send(request)
+    }
+    provider = NFeCore.create({
+      pfx: Buffer.from(certificadoBase64, 'base64'),
+      senha: certificadoSenha,
+      certificate: createForgeNfeCertificateProvider(certificadoBase64, certificadoSenha),
+      ambiente: normalizedEnvironment,
+      uf: normalizedUf,
+      sincrono: true,
+      cIdToken: String(cscId),
+      csc,
+      qrCodeVersao: 2,
+      xmlBuilder: { build: () => xml },
+      transport,
+    })
+  }
+
+  const serviceStatus = await provider.statusServico({ modelo: '65' })
+  if (!isNfeStatusServiceAvailable(serviceStatus)) {
+    return {
+      success: false,
+      status: 'sefaz_unavailable',
+      model: '65',
+      environment: normalizedEnvironment,
+      sefazStatus: serviceStatus.cStat,
+      message: serviceStatus.xMotivo,
+      numberMayHaveBeenConsumed: false,
+    }
+  }
+
+  let result
+  try {
+    result = await provider.transmitir(nfce)
+  } catch (error) {
+    const accessKey = signedXml.match(/Id="NFe(\d{44})"/)?.[1] || null
+    const cStat = /^\d{3}$/.test(String(error?.cStat || '')) ? String(error.cStat) : null
+    // cStat 150 (autorizada fora de prazo) e denegações chegam como exceção na
+    // biblioteca: nunca retransmitir; consultar a situação pela chave.
+    if (cStat === '150') {
+      return {
+        success: false,
+        status: 'transmission_error',
+        model: '65',
+        environment: normalizedEnvironment,
+        sefazStatus: cStat,
+        error: 'A SEFAZ indicou autorização fora de prazo (cStat 150). Consulte a situação pela chave antes de qualquer nova tentativa; não retransmita.',
+        accessKey,
+        signedXml: signedXml || null,
+        qrCode: extractQrCodeFromSignedXml(signedXml),
+        numberMayHaveBeenConsumed: true,
+      }
+    }
+    if (cStat && NFCE_DENIAL_STATUSES.has(cStat)) {
+      return {
+        success: false,
+        status: 'denied',
+        model: '65',
+        environment: normalizedEnvironment,
+        sefazStatus: cStat,
+        error: error instanceof Error ? error.message : 'NFC-e denegada pela SEFAZ.',
+        accessKey,
+        signedXml: signedXml || null,
+        qrCode: extractQrCodeFromSignedXml(signedXml),
+        numberMayHaveBeenConsumed: true,
+      }
+    }
+    const rejected = error?.name === 'SefazRejectError' && Boolean(cStat)
+    return {
+      success: false,
+      status: rejected ? 'rejected' : 'transmission_error',
+      model: '65',
+      environment: normalizedEnvironment,
+      sefazStatus: cStat,
+      error: error instanceof Error ? error.message : 'A resposta da SEFAZ não pôde ser confirmada.',
+      accessKey,
+      signedXml: signedXml || null,
+      qrCode: extractQrCodeFromSignedXml(signedXml),
+      numberMayHaveBeenConsumed: !rejected,
+    }
+  }
+
+  if (!result.autorizada && result.recibo) {
+    // Envio síncrono não deveria gerar recibo; se gerar, não retransmitir.
+    return {
+      success: false,
+      status: 'transmission_error',
+      model: '65',
+      environment: normalizedEnvironment,
+      sefazStatus: result.codigoStatus,
+      error: `A SEFAZ recebeu o lote (recibo ${result.recibo}) sem confirmar a autorização. Consulte a situação antes de tentar novamente; a numeração pode ter sido consumida.`,
+      accessKey: result.chaveAcesso || null,
+      signedXml: result.xmlAssinado || signedXml || null,
+      qrCode: extractQrCodeFromSignedXml(result.xmlAssinado || signedXml),
+      receipt: result.recibo,
+      numberMayHaveBeenConsumed: true,
+    }
+  }
+
+  try {
+    const validateAuthorization = deps.validateAuthorizationFn || validateNfceAuthorizationResult
+    const authorization = validateAuthorization(result, {
+      issuerCnpj: cnpj,
+      series: nfce.identificacao.serie,
+      number: nfce.identificacao.numero,
+      environment: normalizedEnvironment,
+    })
+    if (!authorization.valid) {
+      const authorizationStatus = isNfeAuthorizationStatus(result.codigoStatus)
+      return {
+        success: false,
+        status: authorizationStatus ? 'transmission_error' : 'not_authorized',
+        model: '65',
+        environment: normalizedEnvironment,
+        sefazStatus: result.codigoStatus,
+        error: authorizationStatus
+          ? `A SEFAZ indicou possível autorização, mas a resposta não pôde ser validada: ${authorization.error} Consulte a situação antes de retransmitir.`
+          : authorization.error,
+        accessKey: result.chaveAcesso,
+        signedXml: result.xmlAssinado,
+        qrCode: extractQrCodeFromSignedXml(result.xmlAssinado),
+        ...(authorizationStatus ? { numberMayHaveBeenConsumed: true } : {}),
+      }
+    }
+
+    const qrCode = extractQrCodeFromSignedXml(result.xmlAssinado)
+    if (!qrCode) {
+      return {
+        success: false,
+        status: 'transmission_error',
+        model: '65',
+        environment: normalizedEnvironment,
+        sefazStatus: result.codigoStatus,
+        error: 'A NFC-e foi autorizada, mas o QR Code não foi encontrado no XML assinado. Consulte a situação antes de retransmitir.',
+        accessKey: result.chaveAcesso,
+        signedXml: result.xmlAssinado,
+        numberMayHaveBeenConsumed: true,
+      }
+    }
+    const danfe = deps.danfeFn
+      ? await deps.danfeFn(result.xmlProtocolado)
+      : await new GerarCupomUseCase().execute(result.xmlProtocolado)
+    const authorizationAttestation = createFiscalAuthorizationAttestation({
+      documentId,
+      documentType: 'nfce',
+      environment: normalizedEnvironment,
+      accessKey: result.chaveAcesso,
+      protocol: result.protocolo,
+      sefazStatus: result.codigoStatus,
+      authorizedAt: result.dataAutorizacao?.toISOString() || null,
+      signedXml: result.xmlAssinado,
+      authorizedXml: result.xmlProtocolado,
+      danfe,
+      qrCode,
+      privateKeyPem: deps.privateKeyPem ||
+        privateKeyFromPfx(certificadoBase64, certificadoSenha),
+    })
+    return {
+      success: true,
+      status: 'authorized',
+      model: '65',
+      environment: normalizedEnvironment,
+      uf: normalizedUf,
+      sefazStatus: result.codigoStatus,
+      message: result.motivo,
+      accessKey: result.chaveAcesso,
+      protocol: result.protocolo,
+      authorizedAt: result.dataAutorizacao?.toISOString() || null,
+      signedXml: result.xmlAssinado,
+      authorizedXml: result.xmlProtocolado,
+      qrCode,
+      danfeBase64: danfe.toString('base64'),
+      authorizationAttestation,
+    }
+  } catch (error) {
+    const failure = buildNfePostTransmissionFailure(error, result, signedXml)
+    return { ...failure, model: '65', environment: normalizedEnvironment }
+  }
+}
+
+async function consultNfce({
+  certificadoBase64,
+  certificadoSenha,
+  accessKey,
+  signedXml,
+  documentId,
+  environment,
+  productionConfirmed,
+  uf,
+  cscId,
+  csc,
+  deps = {},
+}) {
+  const normalizedEnvironment = normalizeFiscalEnvironment(environment)
+  if (!normalizedEnvironment) throw new Error('Informe o ambiente da NFC-e: homologacao ou producao.')
+  const gate = productionGateError(normalizedEnvironment, productionConfirmed)
+  if (gate) throw new Error(gate)
+  if (!/^\d{44}$/.test(String(accessKey || '')) || accessKey.slice(20, 22) !== '65' || !signedXml) {
+    throw new Error('Consulta NFC-e exige chave de acesso modelo 65 e XML assinado armazenado.')
+  }
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(documentId || ''))) {
+    throw new Error('Documento NFC-e reservado inválido para consulta.')
+  }
+  const normalizedUf = normalizeUf(uf) ||
+    Object.keys(UF_IBGE_CODES).find(code => UF_IBGE_CODES[code] === accessKey.slice(0, 2))
+  if (!normalizedUf) throw new Error('UF da chave de acesso NFC-e não reconhecida.')
+  const certificateCnpj = assertLocalCertificateForIssuer(
+    certificadoBase64, certificadoSenha, accessKey.slice(6, 20), deps.validateCertificateFn,
+  )
+  const provider = deps.providerFactory
+    ? deps.providerFactory({ environment: normalizedEnvironment, uf: normalizedUf, cscId, csc })
+    : createNfceProvider({
+      certificadoBase64,
+      certificadoSenha,
+      environment: normalizedEnvironment,
+      uf: normalizedUf,
+      cscId: cscId || '1',
+      csc: csc || 'consult-only',
+    })
+  const result = await provider.consultarProtocolo(accessKey, signedXml)
+  if (!isNfeAuthorizationStatus(result.codigoStatus) ||
+      !result.xmlProtocolado ||
+      !isValidNfeAuthorizationProtocol(result.protocolo)) {
+    const denied = NFCE_DENIAL_STATUSES.has(String(result.codigoStatus || ''))
+    return {
+      success: false,
+      status: denied ? 'denied' : 'transmission_error',
+      model: '65',
+      environment: normalizedEnvironment,
+      sefazStatus: result.codigoStatus,
+      message: isNfeAuthorizationStatus(result.codigoStatus)
+        ? 'A SEFAZ indicou possível autorização, mas não retornou protocolo e XML completos. Mantenha a nota pendente e consulte novamente; não retransmita.'
+        : `${result.motivo || 'A consulta não confirmou uma autorização.'} O resultado permanece pendente; consulte novamente antes de retransmitir.`,
+      accessKey,
+      signedXml,
+      qrCode: extractQrCodeFromSignedXml(signedXml),
+      numberMayHaveBeenConsumed: true,
+    }
+  }
+  const validateAuthorization = deps.validateAuthorizationFn || validateNfceAuthorizationResult
+  const authorization = validateAuthorization({
+    xmlAssinado: signedXml,
+    xmlProtocolado: result.xmlProtocolado,
+    chaveAcesso: accessKey,
+    protocolo: result.protocolo,
+    codigoStatus: result.codigoStatus,
+  }, {
+    issuerCnpj: certificateCnpj,
+    series: Number(accessKey.slice(22, 25)),
+    number: Number(accessKey.slice(25, 34)),
+    environment: normalizedEnvironment,
+  })
+  if (!authorization.valid) throw new Error(authorization.error)
+  const qrCode = extractQrCodeFromSignedXml(signedXml)
+  const danfe = deps.danfeFn
+    ? await deps.danfeFn(result.xmlProtocolado)
+    : await new GerarCupomUseCase().execute(result.xmlProtocolado)
+  const authorizationAttestation = createFiscalAuthorizationAttestation({
+    documentId,
+    documentType: 'nfce',
+    environment: normalizedEnvironment,
+    accessKey,
+    protocol: result.protocolo,
+    sefazStatus: result.codigoStatus,
+    authorizedAt: result.dataAutorizacao?.toISOString() || null,
+    signedXml,
+    authorizedXml: result.xmlProtocolado,
+    danfe,
+    qrCode,
+    privateKeyPem: deps.privateKeyPem ||
+      privateKeyFromPfx(certificadoBase64, certificadoSenha),
+  })
+  return {
+    success: true,
+    status: 'authorized',
+    model: '65',
+    environment: normalizedEnvironment,
+    uf: normalizedUf,
+    sefazStatus: result.codigoStatus,
+    message: result.motivo,
+    accessKey,
+    protocol: result.protocolo,
+    authorizedAt: result.dataAutorizacao?.toISOString() || null,
+    signedXml,
+    authorizedXml: result.xmlProtocolado,
+    qrCode,
+    danfeBase64: danfe.toString('base64'),
+    authorizationAttestation,
+  }
+}
+
+
 module.exports = {
   validateCertificateMetadata,
-  buildNfceXmlPlaceholder,
+  validateNfceConnectionRequest,
+  buildNfcePayload,
+  validateNfceRequest,
+  validateNfceAuthorizationResult,
+  testNfceConnection,
+  emitNfce,
+  consultNfce,
+  extractQrCodeFromSignedXml,
+  normalizeFiscalEnvironment,
+  normalizeUf,
+  productionGateError,
+  UF_IBGE_CODES,
+  NFCE_DENIAL_STATUSES,
   validateNfeConnectionRequest,
   validateNfeDistributionRequest,
   buildNfeHomologationPayload,
@@ -1336,6 +2165,7 @@ module.exports = {
   resolveNfeReceiptResult,
   validateNfeAuthorizationResult,
   createNfeAuthorizationAttestation,
+  createFiscalAuthorizationAttestation,
   createNfeSignatureDiagnostic: nfeSignatureDiagnostic.createNfeSignatureDiagnostic,
   getNfeSchemaFileNames: nfeSignatureDiagnostic.getNfeSchemaFileNames,
   signNfeXmlDiagnostic: nfeSignatureDiagnostic.signNfeXmlDiagnostic,

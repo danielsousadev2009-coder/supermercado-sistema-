@@ -16,7 +16,11 @@ test('NFC-e CSC is prepared locally and not sent to Supabase', () => {
   assert.doesNotMatch(main, /supabase.*csc|csc.*supabase/is)
 })
 
-test('NFC-e emission remains disabled while CSC preparation is available', () => {
-  assert.match(main, /CSC preparado localmente, mas emissão NFC-e modelo 65 ainda não está habilitada/)
-  assert.match(main, /nfce: false/)
+test('NFC-e emission endpoints are implemented with local CSC', () => {
+  assert.match(main, /\/fiscal\/nfce\/status/)
+  assert.match(main, /\/fiscal\/nfce\/authorize/)
+  assert.match(main, /\/fiscal\/nfce\/consult/)
+  assert.match(main, /nfce: true/)
+  assert.match(main, /nfce_emission: true/)
+  assert.doesNotMatch(main, /emissão NFC-e modelo 65 ainda não está habilitada/)
 })

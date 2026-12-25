@@ -320,11 +320,13 @@ async function configureLocalNfeCertificate(cnpj) {
   )
 }
 
-async function storeAuthorizedNfeDocuments(result) {
+async function storeAuthorizedFiscalDocuments(result, documentType = 'nfe') {
   if (!/^\d{44}$/.test(String(result.accessKey || ''))) {
-    throw new Error('A resposta autorizada não contém chave NF-e válida.')
+    throw new Error('A resposta autorizada não contém chave fiscal válida.')
   }
-  const directory = path.join(app.getPath('userData'), 'fiscal-documents', 'nfe', result.accessKey)
+  const directory = path.join(
+    app.getPath('userData'), 'fiscal-documents', documentType, result.accessKey,
+  )
   await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 })
   const documents = {
     signedXml: Buffer.from(result.signedXml, 'utf8'),
@@ -358,6 +360,10 @@ async function storeAuthorizedNfeDocuments(result) {
     }
   }
   return localDocuments
+}
+
+function storeAuthorizedNfeDocuments(result) {
+  return storeAuthorizedFiscalDocuments(result, 'nfe')
 }
 
 async function storeNfeSignatureDiagnostic(result) {
@@ -1159,7 +1165,9 @@ function startBridge(portIndex = 0) {
           nfe_status_service: fiscalNfeConnectionStatus === 'status_service_responded',
           nfe_emission: true,
           nfe_blockers: [],
-          nfce: false,
+          nfce: true,
+          nfce_emission: true,
+          nfce_status_service: true,
           xml_generation: true,
           digital_signature: true,
           transmission: true,
@@ -1744,6 +1752,234 @@ function startBridge(portIndex = 0) {
         })
       }
     }
+
+    if (request.method === 'POST' && url.pathname === '/fiscal/nfce/status') {
+      try {
+        const body = await readJson(request)
+        const requestValidation = fiscal.validateNfceConnectionRequest(body)
+        if (!requestValidation.valid) {
+          return sendJson(response, 400, {
+            success: false,
+            status: 'blocked',
+            model: '65',
+            error: requestValidation.error,
+          })
+        }
+        const localCertificate = await loadLocalNfeCertificate()
+        if (!localCertificate) {
+          return sendJson(response, 400, {
+            success: false,
+            status: 'invalid_certificate',
+            model: '65',
+            error: 'Configure o certificado A1 criptografado neste aplicativo antes de testar.',
+          })
+        }
+        if (localCertificate.cnpj !== requestValidation.cnpj) {
+          return sendJson(response, 400, {
+            success: false,
+            status: 'invalid_certificate',
+            model: '65',
+            error: 'O certificado A1 local não corresponde ao CNPJ emitente.',
+          })
+        }
+        const csc = await loadLocalNfceCsc()
+        const result = await fiscal.testNfceConnection({
+          certificadoBase64: localCertificate.certificateBase64,
+          certificadoSenha: localCertificate.password,
+          cnpj: requestValidation.cnpj,
+          uf: requestValidation.uf,
+          environment: requestValidation.environment,
+          productionConfirmed: body.productionConfirmed,
+          deps: csc ? { cscId: csc.cscId, csc: csc.csc } : {},
+        })
+        return sendJson(response, result.success ? 200 : 502, {
+          ...result,
+          sefazStatus: result.status,
+          cscConfigured: Boolean(csc),
+        })
+      } catch (error) {
+        return sendJson(response, 502, {
+          success: false,
+          status: 'connection_failed',
+          model: '65',
+          error: error instanceof Error ? error.message : 'Falha ao consultar o serviço NFC-e da SEFAZ.',
+          errorCategory: fiscal.classifyNfeConnectionError(error),
+        })
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/fiscal/nfce/authorize') {
+      try {
+        const body = await readJson(request)
+        const documentId = String(body.documentId || '')
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(documentId)) {
+          return sendJson(response, 400, {
+            success: false,
+            status: 'invalid_request',
+            model: '65',
+            error: 'Reserve um documento NFC-e antes de transmitir.',
+          })
+        }
+        const built = fiscal.buildNfcePayload(body)
+        if (!built.valid) {
+          return sendJson(response, 400, {
+            success: false,
+            status: 'missing_tax_data',
+            model: '65',
+            missing: built.missing,
+            error: 'Complete os campos fiscais indicados; nenhuma NFC-e foi transmitida.',
+          })
+        }
+        const validation = fiscal.validateNfceRequest({
+          environment: body.configuration?.environment,
+          productionConfirmed: body.configuration?.productionConfirmed,
+          crt: body.configuration?.crt,
+          nfce: built.nfce,
+        })
+        if (!validation.valid) {
+          return sendJson(response, 400, {
+            success: false,
+            status: 'invalid_nfce',
+            model: '65',
+            ...(validation.missing ? { missing: validation.missing } : {}),
+            error: validation.error,
+          })
+        }
+        const localCertificate = await loadLocalNfeCertificate()
+        if (!localCertificate) {
+          return sendJson(response, 400, {
+            success: false,
+            status: 'invalid_certificate',
+            model: '65',
+            error: 'Configure o certificado A1 criptografado neste aplicativo antes de emitir.',
+          })
+        }
+        if (localCertificate.cnpj !== built.cnpj) {
+          return sendJson(response, 400, {
+            success: false,
+            status: 'invalid_certificate',
+            model: '65',
+            error: 'O certificado A1 local não corresponde ao CNPJ emitente.',
+          })
+        }
+        const csc = await loadLocalNfceCsc()
+        if (!csc) {
+          return sendJson(response, 400, {
+            success: false,
+            status: 'missing_csc',
+            model: '65',
+            error: 'Configure o CSC da NFC-e neste computador antes de emitir.',
+          })
+        }
+        const result = await fiscal.emitNfce({
+          nfce: built.nfce,
+          documentId,
+          environment: built.environment,
+          productionConfirmed: body.configuration?.productionConfirmed,
+          uf: built.uf,
+          cscId: csc.cscId,
+          csc: csc.csc,
+          certificadoBase64: localCertificate.certificateBase64,
+          certificadoSenha: localCertificate.password,
+          cnpj: built.cnpj,
+        })
+        if (!result.success) {
+          return sendJson(
+            response,
+            result.status === 'rejected' || result.status === 'denied' ? 422 : 502,
+            result,
+          )
+        }
+        try {
+          result.localDocuments = await storeAuthorizedFiscalDocuments(result, 'nfce')
+        } catch (storageError) {
+          result.localStorageError = storageError instanceof Error
+            ? storageError.message
+            : 'Não foi possível salvar os documentos fiscais localmente.'
+        }
+        return sendJson(response, 200, result)
+      } catch (error) {
+        console.error('[Fiscal NFC-e emission]', error instanceof Error ? error.message : 'Falha inesperada.')
+        return sendJson(response, 400, {
+          success: false,
+          status: 'not_transmitted',
+          model: '65',
+          error: error instanceof Error ? error.message : 'Falha ao transmitir NFC-e para a SEFAZ.',
+          numberMayHaveBeenConsumed: false,
+        })
+      }
+    }
+    if (request.method === 'POST' && url.pathname === '/fiscal/nfce/consult') {
+      try {
+        const body = await readJson(request)
+        const documentId = String(body.documentId || '')
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(documentId)) {
+          return sendJson(response, 400, {
+            success: false,
+            status: 'invalid_request',
+            model: '65',
+            error: 'Documento NFC-e reservado inválido.',
+          })
+        }
+        const accessKey = String(body.accessKey || '')
+        if (!/^\d{44}$/.test(accessKey) || accessKey.slice(20, 22) !== '65' ||
+            typeof body.signedXml !== 'string' || !body.signedXml) {
+          return sendJson(response, 400, {
+            success: false,
+            status: 'invalid_request',
+            model: '65',
+            error: 'Informe a chave de acesso modelo 65 e o XML assinado da NFC-e reservada.',
+          })
+        }
+        const localCertificate = await loadLocalNfeCertificate()
+        if (!localCertificate) {
+          return sendJson(response, 400, {
+            success: false,
+            status: 'invalid_certificate',
+            model: '65',
+            error: 'Configure o certificado A1 criptografado neste aplicativo antes de consultar.',
+          })
+        }
+        if (localCertificate.cnpj !== accessKey.slice(6, 20)) {
+          return sendJson(response, 400, {
+            success: false,
+            status: 'invalid_certificate',
+            model: '65',
+            error: 'O certificado A1 local não corresponde ao CNPJ da chave informada.',
+          })
+        }
+        const csc = await loadLocalNfceCsc()
+        const result = await fiscal.consultNfce({
+          accessKey,
+          signedXml: body.signedXml,
+          documentId,
+          environment: body.environment,
+          productionConfirmed: body.productionConfirmed,
+          uf: body.uf,
+          cscId: csc?.cscId,
+          csc: csc?.csc,
+          certificadoBase64: localCertificate.certificateBase64,
+          certificadoSenha: localCertificate.password,
+        })
+        if (result.success) {
+          try {
+            result.localDocuments = await storeAuthorizedFiscalDocuments(result, 'nfce')
+          } catch (storageError) {
+            result.localStorageError = storageError instanceof Error
+              ? storageError.message
+              : 'Não foi possível salvar os documentos fiscais localmente.'
+          }
+        }
+        return sendJson(response, 200, result)
+      } catch (error) {
+        console.error('[Fiscal NFC-e consultation]', error instanceof Error ? error.message : 'Falha inesperada.')
+        return sendJson(response, 502, {
+          success: false,
+          status: 'consultation_failed',
+          model: '65',
+          error: error instanceof Error ? error.message : 'Falha ao consultar a situação da NFC-e.',
+        })
+      }
+    }
     if (request.method === 'GET' && url.pathname === '/fiscal/nfce/csc/status') {
       try {
         const csc = await loadLocalNfceCsc()
@@ -1788,10 +2024,11 @@ function startBridge(portIndex = 0) {
       }
     }
     if (url.pathname.startsWith('/fiscal/nfce/')) {
-      return sendJson(response, 410, {
+      return sendJson(response, 404, {
         success: false,
-        status: 'unsupported_model',
-        error: 'CSC preparado localmente, mas emissão NFC-e modelo 65 ainda não está habilitada.',
+        status: 'not_found',
+        model: '65',
+        error: 'Endpoint NFC-e não encontrado.',
       })
     }
     return sendJson(response, 404, { error: 'Endpoint não encontrado' })

@@ -182,7 +182,7 @@ app.post('/fiscal/nfce/authorize', (_req, res) => {
   res.status(501).json({
     success: false,
     status: 'blocked',
-    error: 'Integração fiscal não configurada',
+    error: 'Emissão NFC-e requer o aplicativo SuperMarket Desktop (certificado A1 e CSC locais). Nenhuma nota foi transmitida.',
     missing: [
       'modelo de certificado A1 válido',
       'senha segura do certificado',

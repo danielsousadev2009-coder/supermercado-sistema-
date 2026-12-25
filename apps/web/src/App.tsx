@@ -410,6 +410,37 @@ type NfeAuthorizedResult = {
   localStorageError?: string
 }
 
+type NfceAuthorizedResult = {
+  accessKey: string
+  protocol: string
+  signedXml: string
+  authorizedXml: string
+  danfeBase64: string
+  sefazStatus: string
+  message: string
+  authorizedAt: string | null
+  environment: 'homologacao' | 'producao'
+  qrCode: string
+  authorizationAttestation: {
+    payload: {
+      version: 2
+      documentId: string
+      documentType: 'nfce'
+      environment: 'homologacao' | 'producao'
+      accessKey: string
+      protocol: string
+      sefazStatus: string
+      authorizedAt: string | null
+      signedXml: string
+      authorizedXml: string
+      danfeSha256: string
+      qrCode: string | null
+    }
+    signature: string
+  }
+  localStorageError?: string
+}
+
 function salesProfileFor(
   product: { product_nfe_sales_profiles?: NfeSalesProfile | NfeSalesProfile[] | null } |
     Array<{ product_nfe_sales_profiles?: NfeSalesProfile | NfeSalesProfile[] | null }> |
@@ -1081,6 +1112,7 @@ function ProductNfeProfilesPage({ onOpenIssuerSettings }: { onOpenIssuerSettings
   const filteredProducts = useMemo(() => products.filter(product =>
     product.name.toLowerCase().includes(search.toLowerCase())
   ), [products, search])
+
 
   useEffect(() => {
     if (!supabase) return
@@ -2972,6 +3004,23 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
   const [nfceCscConfigured, setNfceCscConfigured] = useState(false)
   const [nfceCscStatusCscId, setNfceCscStatusCscId] = useState('')
   const [nfceCscMessage, setNfceCscMessage] = useState('')
+  const [nfceEnvironment, setNfceEnvironment] = useState<'homologacao' | 'producao'>('homologacao')
+  const [nfceEnabled, setNfceEnabled] = useState(false)
+  const [nfceAuthorizationMode, setNfceAuthorizationMode] = useState('blocked')
+  const [nfceSeries, setNfceSeries] = useState('1')
+  const [nfceNextNumber, setNfceNextNumber] = useState('1')
+  const [nfceNatureOperation, setNfceNatureOperation] = useState('VENDA AO CONSUMIDOR')
+  const [nfceProductionConfirmed, setNfceProductionConfirmed] = useState(false)
+  const [nfceConsumerDocument, setNfceConsumerDocument] = useState('')
+  const [nfceConsumerName, setNfceConsumerName] = useState('')
+  const [emittingNfce, setEmittingNfce] = useState(false)
+  const [nfceConnectionMessage, setNfceConnectionMessage] = useState('')
+  const [lastNfceResult, setLastNfceResult] = useState<{
+    accessKey: string
+    protocol: string
+    qrCode: string
+    environment: string
+  } | null>(null)
   const [bridgeFiscalStatus, setBridgeFiscalStatus] = useState<Record<string, unknown> | null>(null)
   const [bridgeOnline, setBridgeOnline] = useState(false)
   const [bridgeError, setBridgeError] = useState('')
@@ -3219,19 +3268,34 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
     setDocumentsLoadError('')
   }
 
-  async function persistAuthorizedNfe(
+  async function persistAuthorizedFiscal(
     documentId: string,
     storeId: string,
-    result: NfeAuthorizedResult,
+    result: NfeAuthorizedResult | NfceAuthorizedResult,
+    documentType: 'nfe' | 'nfce' = 'nfe',
   ) {
     if (!supabase) throw new Error('Supabase não está configurado.')
+    const attestationPayload = result.authorizationAttestation?.payload as
+      | NfeAuthorizedResult['authorizationAttestation']['payload']
+      | NfceAuthorizedResult['authorizationAttestation']['payload']
+      | undefined
     if (!/^\d{44}$/.test(result.accessKey) || !result.protocol ||
         !['100', '150'].includes(result.sefazStatus) ||
-        result.authorizationAttestation?.payload.documentId !== documentId ||
-        result.authorizationAttestation.payload.accessKey !== result.accessKey ||
-        result.authorizationAttestation.payload.protocol !== result.protocol) {
+        attestationPayload?.documentId !== documentId ||
+        attestationPayload.accessKey !== result.accessKey ||
+        attestationPayload.protocol !== result.protocol ||
+        (documentType === 'nfce' && (
+          attestationPayload.version !== 2 ||
+          (attestationPayload as NfceAuthorizedResult['authorizationAttestation']['payload'])
+            .documentType !== 'nfce' ||
+          !(result as NfceAuthorizedResult).qrCode
+        ))) {
       throw new Error('A resposta ou a atestação de autorização da SEFAZ está incompleta ou divergente.')
     }
+    const recordResultRpc = documentType === 'nfce'
+      ? 'record_nfce_result'
+      : 'record_nfe_homologation_result'
+    const qrCode = documentType === 'nfce' ? (result as NfceAuthorizedResult).qrCode : null
     const { data: duplicate, error: duplicateError } = await supabase.from('fiscal_documents')
       .select('id')
       .eq('access_key', result.accessKey)
@@ -3261,7 +3325,7 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
         throw new Error(`O arquivo fiscal existente diverge do retorno validado: ${path}`)
       }
     }
-    const basePath = `${storeId}/nfe/${result.accessKey}`
+    const basePath = `${storeId}/${documentType}/${result.accessKey}`
     const files = [
       {
         path: `${basePath}/assinado.xml`,
@@ -3285,12 +3349,13 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
       }
     } catch (error) {
       const uploadErrorMessage = error instanceof Error ? error.message : 'Falha ao armazenar documentos fiscais.'
-      const { error: recordError } = await supabase.rpc('record_nfe_homologation_result', {
+      const { error: recordError } = await supabase.rpc(recordResultRpc, {
         p_document_id: documentId,
         p_status: 'transmitting',
         p_access_key: result.accessKey,
         p_xml_signed: result.signedXml,
         p_sefaz_message: `Retorno autorizado recebido; armazenamento remoto pendente: ${uploadErrorMessage}`,
+        ...(documentType === 'nfce' ? { p_qr_code: qrCode } : {}),
       })
       if (recordError) {
         throw new Error(`${uploadErrorMessage} Não foi possível manter a consulta pendente: ${recordError.message}`)
@@ -3307,12 +3372,13 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
     })
     if (recordError || authorizationResult?.success !== true) {
       const message = `A atestação da autorização não foi validada pelo servidor: ${recordError?.message || 'resposta inválida.'}`
-      const { error: pendingError } = await supabase.rpc('record_nfe_homologation_result', {
+      const { error: pendingError } = await supabase.rpc(recordResultRpc, {
         p_document_id: documentId,
         p_status: 'transmitting',
         p_access_key: result.accessKey,
         p_xml_signed: result.signedXml,
         p_sefaz_message: message,
+        ...(documentType === 'nfce' ? { p_qr_code: qrCode } : {}),
       })
       if (pendingError) throw new Error(`${message} Não foi possível manter a consulta pendente: ${pendingError.message}`)
       throw new Error(message)
@@ -3322,6 +3388,14 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
       danfe: files[2].body,
       localStorageError: result.localStorageError || '',
     }
+  }
+
+  function persistAuthorizedNfe(
+    documentId: string,
+    storeId: string,
+    result: NfeAuthorizedResult,
+  ) {
+    return persistAuthorizedFiscal(documentId, storeId, result, 'nfe')
   }
 
   function downloadNfeDanfe(blob: Blob, accessKey: string) {
@@ -3383,6 +3457,7 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
     sale: NfeTestSale,
     companyData: NonNullable<typeof company>,
     configuration: Record<string, unknown>,
+    recipientOverride?: Record<string, unknown>,
   ) {
     return {
       sale: {
@@ -3414,7 +3489,7 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
         postalCode: companyData.cep || '',
       },
       configuration,
-      recipient,
+      recipient: recipientOverride || recipient,
     }
   }
 
@@ -3709,7 +3784,7 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
     try {
       const { data: storeId, error: storeError } = await supabase.rpc('current_store_id')
       if (storeError || !storeId) throw new Error(storeError?.message || 'Estabelecimento não encontrado.')
-      const path = `${storeId}/nfe/${document.access_key}/danfe.pdf`
+      const path = `${storeId}/${document.document_type}/${document.access_key}/danfe.pdf`
       const { data, error } = await supabase.storage.from('fiscal-documents').createSignedUrl(path, 60)
       if (error) throw new Error(error.message)
       window.open(data.signedUrl, '_blank', 'noopener,noreferrer')
@@ -4044,7 +4119,7 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
       setNfceCscConfigured(true)
       setNfceCscStatusCscId(result.cscId || nfceCscId.trim())
       setNfceCsc('')
-      setNfceCscMessage('CSC salvo criptografado neste computador. Ainda não habilita emissão NFC-e.')
+      setNfceCscMessage('CSC salvo criptografado neste computador e pronto para a emissão NFC-e.')
     } catch (error) {
       setNfceCscMessage(error instanceof Error ? error.message : 'Não foi possível salvar o CSC local.')
     }
@@ -4064,6 +4139,345 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
       setNfceCscMessage(error instanceof Error ? error.message : 'Não foi possível remover o CSC local.')
     }
   }
+
+  function productionConfirmationFlag() {
+    return nfceEnvironment === 'producao' && nfceProductionConfirmed
+  }
+
+  async function testNfceConnection() {
+    setNfceConnectionMessage('')
+    try {
+      if (!company) throw new Error('Configure os dados da empresa antes de testar a NFC-e.')
+      if (nfceEnvironment === 'producao' && !nfceProductionConfirmed) {
+        throw new Error('Marque a confirmação explícita de produção antes de consultar a SEFAZ em produção.')
+      }
+      const response = await bridgeFetch('/fiscal/nfce/status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          environment: nfceEnvironment,
+          productionConfirmed: productionConfirmationFlag(),
+          cnpj: company.cnpj,
+          uf: company?.state_code || 'MA',
+        }),
+      })
+      const result = await response.json()
+      if (!response.ok || !result.success) {
+        throw new Error(result.error || result.message || 'Não foi possível conectar ao serviço NFC-e da SEFAZ.')
+      }
+      setNfceConnectionMessage(
+        `Serviço NFC-e modelo 65 respondeu em ${nfceEnvironment} (cStat ${result.sefazStatus || result.status}). ` +
+        'Isso não comprova credenciamento nem autoriza emissão.',
+      )
+      return true
+    } catch (error) {
+      setNfceConnectionMessage(
+        error instanceof Error ? error.message : 'Local Bridge fiscal indisponível.',
+      )
+      return false
+    }
+  }
+
+  async function setNfceActivation(enabled: boolean) {
+    if (!supabase) return
+    try {
+      const membership = await getCurrentStoreMembership()
+      if (membership.role !== 'owner') {
+        setMessage('Somente o proprietário pode habilitar ou bloquear a emissão NFC-e.')
+        return
+      }
+    } catch (membershipError) {
+      setMessage(membershipError instanceof Error
+        ? `Não foi possível verificar a permissão do proprietário: ${membershipError.message}`
+        : 'Não foi possível verificar a permissão do proprietário.')
+      return
+    }
+    if (enabled && nfceEnvironment === 'producao') {
+      if (!nfceProductionConfirmed) {
+        setMessage('Marque a confirmação explícita de produção antes de habilitar a NFC-e em produção.')
+        return
+      }
+      if (!window.confirm(
+        'ATENÇÃO: isso habilita a emissão de NFC-e em PRODUÇÃO, com valor fiscal real. ' +
+        'Confirme que a loja está credenciada para NFC-e na SEFAZ da UF, que o CSC e o ' +
+        'certificado A1 são os da loja e que os perfis tributários foram validados com o contador.',
+      )) return
+    } else if (enabled && !window.confirm(
+      'Habilitar a transmissão de NFC-e somente em homologação? Nenhuma nota será enviada agora.',
+    )) return
+    if (!enabled && !window.confirm(
+      'Bloquear novas emissões de NFC-e? Transmissões pendentes ainda exigem consulta antes de qualquer nova tentativa.',
+    )) return
+
+    setSaving(true)
+    const { error } = await supabase.rpc('set_nfce_emission_enabled', {
+      p_environment: nfceEnvironment,
+      p_enabled: enabled,
+      p_production_confirmed: productionConfirmationFlag(),
+      p_series: Number(nfceSeries) || null,
+      p_next_number: Number(nfceNextNumber) || null,
+      p_nature_operation: nfceNatureOperation.trim() || null,
+    })
+    if (error) {
+      setMessage(`Não foi possível ${enabled ? 'habilitar' : 'bloquear'} a NFC-e: ${error.message}. Confirme se a migration 202612240009 foi aplicada.`)
+    } else {
+      setNfceEnabled(enabled)
+      setNfceAuthorizationMode(enabled ? nfceEnvironment : 'blocked')
+      setMessage(enabled
+        ? `Emissão NFC-e habilitada em ${nfceEnvironment}. Nenhuma nota foi transmitida ainda.`
+        : 'Novas emissões de NFC-e bloqueadas. Consulte qualquer transmissão pendente antes de tentar novamente.')
+    }
+    setSaving(false)
+  }
+
+  async function emitNfceForSelectedSale() {
+    if (!supabase || emittingNfce) return
+    const sale = testSales.find(item => item.id === selectedTestSaleId)
+    if (!sale || !company) {
+      setMessage('Selecione uma venda concluída e configure os dados da empresa.')
+      return
+    }
+    if (!nfceEnabled || nfceAuthorizationMode !== nfceEnvironment) {
+      setMessage(`Habilite explicitamente a emissão NFC-e em ${nfceEnvironment} antes de emitir.`)
+      return
+    }
+    if (!hasCertificate) {
+      setMessage('Configure o certificado A1 neste computador antes de emitir NFC-e.')
+      return
+    }
+    if (!nfceCscConfigured) {
+      setMessage('Salve o CSC da NFC-e neste computador antes de emitir.')
+      return
+    }
+    if (nfceEnvironment === 'producao') {
+      if (!nfceProductionConfirmed) {
+        setMessage('Marque a confirmação explícita de produção antes de emitir NFC-e em produção.')
+        return
+      }
+      if (!window.confirm(
+        `Emitir NFC-e em PRODUÇÃO para a venda ${sale.number} ` +
+        `(${Number(sale.total).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })})? ` +
+        'A nota terá valor fiscal real e a numeração será consumida.',
+      )) return
+    }
+
+    setEmittingNfce(true)
+    setLastNfceResult(null)
+    setMessage('Testando o serviço NFC-e da SEFAZ antes de reservar numeração...')
+    let documentId: string | null = null
+    let documentResultRecorded = false
+    try {
+      const membership = await getCurrentStoreMembership()
+      if (membership.role !== 'owner') {
+        throw new Error('Somente o proprietário pode transmitir NFC-e.')
+      }
+      const { data: fiscalConfiguration, error: fiscalConfigurationError } = await supabase
+        .from('fiscal_configurations')
+        .select('nfce_enabled,nfce_environment,nfce_authorization_mode')
+        .eq('store_id', membership.store_id)
+        .maybeSingle()
+      if (fiscalConfigurationError) throw new Error(fiscalConfigurationError.message)
+      if (fiscalConfiguration?.nfce_enabled !== true ||
+          fiscalConfiguration.nfce_environment !== nfceEnvironment ||
+          fiscalConfiguration.nfce_authorization_mode !== nfceEnvironment) {
+        throw new Error(`Emissão bloqueada: habilite explicitamente a NFC-e em ${nfceEnvironment}.`)
+      }
+      const { data: existingDocuments, error: existingError } = await supabase
+        .from('fiscal_documents')
+        .select('id,status')
+        .eq('sale_id', sale.id)
+        .eq('document_type', 'nfce')
+        .eq('environment', nfceEnvironment)
+        .in('status', ['pending', 'transmitting', 'authorized', 'contingency'])
+        .limit(1)
+      if (existingError) throw new Error(`Não foi possível verificar duplicidade da venda: ${existingError.message}`)
+      if (existingDocuments && existingDocuments.length > 0) {
+        throw new Error('Esta venda já possui NFC-e pendente ou autorizada neste ambiente. Consulte o documento em vez de retransmitir.')
+      }
+
+      if (!await testNfceConnection()) {
+        throw new Error('O serviço NFC-e da SEFAZ não respondeu; nenhuma numeração foi reservada.')
+      }
+
+      const { data: reservationData, error: reservationError } = await supabase.rpc(
+        'reserve_nfce_document',
+        {
+          p_sale_id: sale.id,
+          p_environment: nfceEnvironment,
+          p_production_confirmed: productionConfirmationFlag(),
+        },
+      )
+      if (reservationError) throw new Error(reservationError.message)
+      const reservation = Array.isArray(reservationData) ? reservationData[0] : reservationData
+      if (!reservation?.document_id || !reservation.series || !reservation.number) {
+        throw new Error('A reserva da numeração NFC-e retornou dados inválidos.')
+      }
+      const reservedDocumentId = String(reservation.document_id)
+      documentId = reservedDocumentId
+      setNfceNextNumber(String(Number(reservation.number) + 1))
+
+      const response = await bridgeFetch('/fiscal/nfce/authorize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          documentId: reservedDocumentId,
+          ...buildNfeRequestPayload(sale, company, {
+            environment: nfceEnvironment,
+            productionConfirmed: productionConfirmationFlag(),
+            crt: form.nfeCrt,
+            series: reservation.series,
+            number: reservation.number,
+            naturezaOperacao: nfceNatureOperation.trim() || 'VENDA AO CONSUMIDOR',
+            uf: company?.state_code || 'MA',
+          }, {
+            document: onlyDigits(nfceConsumerDocument),
+            name: nfceConsumerName.trim(),
+          }),
+        }),
+      })
+      const result = await response.json()
+      if (!response.ok || !result.success) {
+        const status = result.status === 'rejected' || result.status === 'denied'
+          ? 'rejected'
+          : result.status === 'transmission_error' || result.status === 'not_authorized'
+            ? 'transmitting'
+            : 'not_transmitted'
+        const { error: recordError } = await supabase.rpc('record_nfce_result', {
+          p_document_id: documentId,
+          p_status: status,
+          p_access_key: result.accessKey || null,
+          p_xml_signed: result.signedXml || null,
+          p_sefaz_status: status === 'transmitting' && ['100', '150'].includes(result.sefazStatus)
+            ? null
+            : result.sefazStatus || null,
+          p_sefaz_message: result.error || result.message || 'Resultado da transmissão não confirmado.',
+          p_qr_code: result.qrCode || null,
+        })
+        if (recordError) {
+          throw new Error(`${result.error || 'Falha ao transmitir NFC-e.'} Não foi possível registrar o resultado: ${recordError.message}`)
+        }
+        documentResultRecorded = true
+        await loadFiscalDocuments()
+        setMessage(status === 'transmitting'
+          ? `${result.error || 'Resposta da SEFAZ não confirmada.'} Não tente novamente com esta numeração até consultar seu estado.`
+          : status === 'not_transmitted'
+            ? result.missing?.length
+              ? `Nenhuma nota transmitida. Pendências: ${result.missing.join(', ')}.`
+              : result.error || 'Nenhuma nota foi transmitida.'
+            : `NFC-e ${result.status === 'denied' ? 'denegada' : 'rejeitada'} pela SEFAZ (cStat ${result.sefazStatus || '—'}): ${result.error || result.message || ''}`)
+        return
+      }
+
+      const saved = await persistAuthorizedFiscal(
+        reservedDocumentId,
+        membership.store_id,
+        result as NfceAuthorizedResult,
+        'nfce',
+      )
+      documentResultRecorded = true
+      setLastNfceResult({
+        accessKey: result.accessKey,
+        protocol: result.protocol,
+        qrCode: result.qrCode,
+        environment: result.environment,
+      })
+      if (!saved.uploadErrorMessage) downloadNfeDanfe(saved.danfe, result.accessKey)
+      await loadFiscalDocuments()
+      setMessage(saved.uploadErrorMessage
+        ? `NFC-e autorizada pela SEFAZ, mas o upload dos documentos falhou: ${saved.uploadErrorMessage}.`
+        : `NFC-e autorizada em ${result.environment}. Protocolo ${result.protocol}; chave ${result.accessKey}. O DANFE NFC-e foi baixado em PDF.`)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Não foi possível emitir a NFC-e.'
+      if (documentId && !documentResultRecorded) {
+        const { error: recordError } = await supabase.rpc('record_nfce_result', {
+          p_document_id: documentId,
+          p_status: 'transmitting',
+          p_sefaz_message: message,
+        })
+        if (recordError) setMessage(`${message} Não foi possível atualizar o documento reservado: ${recordError.message}`)
+        else setMessage(`${message} A numeração foi reservada; consulte o estado antes de tentar novamente.`)
+      } else {
+        setMessage(message)
+      }
+    } finally {
+      setEmittingNfce(false)
+    }
+  }
+
+  async function consultNfceDocument(document: typeof documents[number]) {
+    if (!supabase || emittingNfce || !document.access_key) return
+    const environment = document.environment === 'producao' ? 'producao' : 'homologacao'
+    if (environment === 'producao' && !window.confirm(
+      'Consultar a situação desta NFC-e de produção diretamente na SEFAZ?',
+    )) return
+    setEmittingNfce(true)
+    setMessage('Consultando a situação da NFC-e diretamente na SEFAZ...')
+    try {
+      const { data: savedDocument, error: documentError } = await supabase.from('fiscal_documents')
+        .select('xml_signed,status')
+        .eq('id', document.id)
+        .single()
+      if (documentError) throw new Error(documentError.message)
+      if (savedDocument.status !== 'transmitting' || !savedDocument.xml_signed) {
+        throw new Error('O documento não está pendente de consulta ou não possui XML assinado.')
+      }
+      const response = await bridgeFetch('/fiscal/nfce/consult', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          documentId: document.id,
+          accessKey: document.access_key,
+          signedXml: savedDocument.xml_signed,
+          environment,
+          productionConfirmed: environment === 'producao',
+          uf: company?.state_code || 'MA',
+        }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error || 'A consulta à SEFAZ falhou.')
+      if (!result.success) {
+        const { error: updateError } = await supabase.rpc('record_nfce_result', {
+          p_document_id: document.id,
+          p_status: result.status === 'denied' ? 'rejected' : 'transmitting',
+          p_access_key: document.access_key,
+          p_xml_signed: savedDocument.xml_signed,
+          p_sefaz_status: ['100', '150'].includes(result.sefazStatus)
+            ? null
+            : result.sefazStatus || null,
+          p_sefaz_message: result.message || result.error || 'A SEFAZ ainda não confirmou autorização.',
+          p_qr_code: result.qrCode || null,
+        })
+        if (updateError) throw new Error(updateError.message)
+        await loadFiscalDocuments()
+        setMessage(`SEFAZ cStat ${result.sefazStatus || 'indisponível'}: ${result.message || 'a situação continua pendente.'}`)
+        return
+      }
+      const membership = await getCurrentStoreMembership()
+      if (membership.role !== 'owner') {
+        throw new Error('Somente o proprietário pode registrar a autorização consultada.')
+      }
+      const saved = await persistAuthorizedFiscal(
+        document.id,
+        membership.store_id,
+        result as NfceAuthorizedResult,
+        'nfce',
+      )
+      setLastNfceResult({
+        accessKey: result.accessKey,
+        protocol: result.protocol,
+        qrCode: result.qrCode,
+        environment: result.environment,
+      })
+      if (!saved.uploadErrorMessage) downloadNfeDanfe(saved.danfe, result.accessKey)
+      await loadFiscalDocuments()
+      setMessage(`Autorização NFC-e confirmada pela SEFAZ. Protocolo ${result.protocol}; DANFE baixado.`)
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Não foi possível consultar a NFC-e.')
+    } finally {
+      setEmittingNfce(false)
+    }
+  }
+
 
   useEffect(() => {
     if (!supabase) return
@@ -4138,6 +4552,12 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
       await loadNfeTestSales()
       setNfeEnabled(Boolean(fiscal?.nfe_enabled))
       setNfeAuthorizationMode(fiscal?.nfe_authorization_mode || 'blocked')
+      setNfceEnabled(Boolean(fiscal?.nfce_enabled))
+      setNfceAuthorizationMode(fiscal?.nfce_authorization_mode || 'blocked')
+      setNfceEnvironment(fiscal?.nfce_environment === 'producao' ? 'producao' : 'homologacao')
+      setNfceSeries(String(fiscal?.nfce_series || 1))
+      setNfceNextNumber(String(fiscal?.nfce_next_number || 1))
+      setNfceNatureOperation(fiscal?.nfce_nature_operation || 'VENDA AO CONSUMIDOR')
       if (dfeStateResult.error || incomingDocumentsResult.error) {
         setMessage('Aplique a migration 016 para habilitar o armazenamento seguro da sincronização DF-e.')
       } else {
@@ -4323,7 +4743,7 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
           { value: '2', label: '2 — Simples Nacional, excesso de sublimite' },
           { value: '3', label: '3 — Regime normal' },
         ]
-  const displayedDocuments = documents.filter(document => document.document_type === 'nfe')
+  const displayedDocuments = documents
   const hasAuthorizedHomologationNfe = displayedDocuments.some(document =>
     document.environment === 'homologacao' &&
     document.status === 'authorized' &&
@@ -4465,23 +4885,101 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
           <small className="fiscal-shared-hint">O seletor de arquivo e a senha abrem em janela nativa do Electron; o PFX/P12 e a senha não passam pelo frontend remoto nem pelo Supabase. O A1 é criptografado pelo sistema operacional.</small>
         </div>
         <section className="nfce-csc-section">
-          <h2>NFC-e modelo 65 — preparação do CSC</h2>
-          <p>Esta seção prepara o CSC localmente. Ela não habilita emissão NFC-e nem substitui credenciamento/QR Code/contingência.</p>
+          <h2>NFC-e modelo 65 — emissão e conexão SEFAZ</h2>
+          <p>
+            Emissão síncrona com QR Code, certificado A1 e CSC locais. Produção só é
+            liberada com habilitação explícita do proprietário e confirmação nesta tela;
+            nada é transmitido sem você clicar em emitir.
+          </p>
           <div className="form-grid fiscal-grid">
+            <label>Ambiente NFC-e
+              <select
+                value={nfceEnvironment}
+                onChange={event => {
+                  setNfceEnvironment(event.target.value as 'homologacao' | 'producao')
+                  setNfceProductionConfirmed(false)
+                }}
+              >
+                <option value="homologacao">Homologação (sem valor fiscal)</option>
+                <option value="producao">Produção (valor fiscal real)</option>
+              </select>
+            </label>
+            <label>Série NFC-e<input type="number" min="1" max="999" value={nfceSeries} onChange={event => setNfceSeries(event.target.value)} /></label>
+            <label>Próximo número NFC-e<input type="number" min="1" value={nfceNextNumber} onChange={event => setNfceNextNumber(event.target.value)} /></label>
+            <label>Natureza da operação<input value={nfceNatureOperation} onChange={event => setNfceNatureOperation(event.target.value)} /></label>
             <label>CSC ID
               <input value={nfceCscId} onChange={event => setNfceCscId(event.target.value.replace(/\D/g, ''))} inputMode="numeric" placeholder="ID informado pela SEFAZ" />
             </label>
             <label>Código CSC
               <input type="password" value={nfceCsc} onChange={event => setNfceCsc(event.target.value)} placeholder="Código secreto" autoComplete="off" />
             </label>
+            <label>CPF/CNPJ do consumidor (opcional)<input value={nfceConsumerDocument} onChange={event => setNfceConsumerDocument(onlyDigits(event.target.value))} maxLength={14} /></label>
+            <label>Nome do consumidor (opcional)<input value={nfceConsumerName} onChange={event => setNfceConsumerName(event.target.value)} /></label>
+            <label className="wide">Venda concluída
+              <select value={selectedTestSaleId} onChange={event => setSelectedTestSaleId(event.target.value)}>
+                <option value="">Selecione uma venda</option>
+                {testSales.map(sale => (
+                  <option key={sale.id} value={sale.id}>
+                    {sale.number} • {new Date(sale.created_at).toLocaleString('pt-BR')} • {Number(sale.total).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                  </option>
+                ))}
+              </select>
+            </label>
           </div>
+          {nfceEnvironment === 'producao' && (
+            <label className="nfce-production-confirmation">
+              <input
+                type="checkbox"
+                checked={nfceProductionConfirmed}
+                onChange={event => setNfceProductionConfirmed(event.target.checked)}
+              />
+              Confirmo a emissão em PRODUÇÃO: loja credenciada para NFC-e na SEFAZ,
+              CSC e certificado A1 da loja, e perfis tributários validados com o contador.
+            </label>
+          )}
           <div className="nfe-connection-actions">
             <button type="button" disabled={!bridgeOnline} onClick={() => void saveNfceCsc()}>Salvar CSC neste computador</button>
             {nfceCscConfigured && <button type="button" className="secondary-button" onClick={() => void clearNfceCsc()}>Remover CSC deste computador</button>}
             <button type="button" className="secondary-button" onClick={() => void loadNfceCscStatus()}>Consultar configuração local</button>
+            <button type="button" className="secondary-button" disabled={!bridgeOnline || !hasCertificate} onClick={() => void testNfceConnection()}>
+              Testar conexão SEFAZ NFC-e ({nfceEnvironment})
+            </button>
+            <button
+              type="button"
+              className={nfceEnabled && nfceAuthorizationMode === nfceEnvironment ? 'secondary-button' : 'auth-submit'}
+              disabled={saving}
+              onClick={() => void setNfceActivation(!(nfceEnabled && nfceAuthorizationMode === nfceEnvironment))}
+            >
+              {nfceEnabled && nfceAuthorizationMode === nfceEnvironment
+                ? `Bloquear emissão NFC-e em ${nfceEnvironment}`
+                : `Habilitar emissão NFC-e em ${nfceEnvironment}`}
+            </button>
+            <button
+              type="button"
+              disabled={emittingNfce || !selectedTestSaleId || !nfceEnabled || nfceAuthorizationMode !== nfceEnvironment}
+              onClick={() => void emitNfceForSelectedSale()}
+            >
+              {emittingNfce ? 'Emitindo...' : `Emitir NFC-e da venda em ${nfceEnvironment}`}
+            </button>
           </div>
-          <small>CSC configurado: {nfceCscConfigured ? `sim (ID ${nfceCscStatusCscId || nfceCscId || 'não informado'})` : 'não'}. O código é criptografado pelo sistema operacional e não é enviado ao Supabase.</small>
+          <small>
+            Estado: {nfceEnabled && nfceAuthorizationMode === nfceEnvironment
+              ? `habilitada em ${nfceEnvironment}`
+              : 'bloqueada'} •
+            CSC configurado: {nfceCscConfigured ? `sim (ID ${nfceCscStatusCscId || nfceCscId || 'não informado'})` : 'não'} •
+            Certificado A1: {hasCertificate ? 'validado neste computador' : 'não configurado'}.
+            O CSC é criptografado pelo sistema operacional e não é enviado ao Supabase.
+          </small>
+          {nfceConnectionMessage && <p className="fiscal-warning">{nfceConnectionMessage}</p>}
           {nfceCscMessage && <p className="fiscal-warning">{nfceCscMessage}</p>}
+          {lastNfceResult && (
+            <div className="nfe-required-fields" role="status" aria-live="polite">
+              <strong>NFC-e autorizada em {lastNfceResult.environment}</strong>
+              <small>Protocolo: <code>{lastNfceResult.protocol}</code></small>
+              <small>Chave de acesso: <code>{lastNfceResult.accessKey}</code></small>
+              <small>QR Code: <code>{lastNfceResult.qrCode}</code></small>
+            </div>
+          )}
         </section>
         <section className="nfe-connection">
             <h2>NF-e modelo 55 — conexão com a SEFAZ</h2>
@@ -4675,9 +5173,9 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
                   <td>{document.environment}</td>
                   <td>{document.status}</td>
                   <td>
-                    {document.document_type === 'nfe' && document.status === 'transmitting' && document.access_key
-                        ? <button type="button" disabled={emittingTestNfe} onClick={() => void consultNfeDocument(document)}>Consultar SEFAZ</button>
-                        : document.document_type === 'nfe' && document.status === 'authorized' && document.access_key
+                    {document.status === 'transmitting' && document.access_key
+                        ? <button type="button" disabled={emittingTestNfe || emittingNfce} onClick={() => void (document.document_type === 'nfce' ? consultNfceDocument(document) : consultNfeDocument(document))}>Consultar SEFAZ</button>
+                        : document.status === 'authorized' && document.access_key
                           ? <button type="button" onClick={() => void downloadStoredNfeDanfe(document)}>Baixar DANFE</button>
                         : '-'}
                   </td>
