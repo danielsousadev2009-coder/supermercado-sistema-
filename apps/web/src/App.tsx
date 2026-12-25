@@ -81,53 +81,59 @@ type DiagnosticReport = {
 
 declare global {
   interface Window {
-    supermarketBridgeToken?: string
+    // Exposto pelo preload do Electron (Fase 0/C1+M14). O token do bridge
+    // nunca chega à página: quem autentica é a closure do preload.
+    supermarketBridge?: {
+      fetch: (
+        path: string,
+        init?: { method?: string; body?: string; timeoutMs?: number },
+      ) => Promise<{ status: number; body: string }>
+    }
   }
 }
 
 function bridgeFetch(path: string, init: RequestInit = {}) {
-  return findDesktopBridge().then(baseUrl => {
-    const headers = new Headers(init.headers)
-    if (window.supermarketBridgeToken) {
-      headers.set('X-Supermarket-Bridge-Token', window.supermarketBridgeToken)
-    }
-    return fetch(`${baseUrl}${path}`, { ...init, headers, cache: 'no-store' })
-      .catch(() => {
-        desktopBridgeBaseUrl = null
-        throw new Error('A conexão com o Local Bridge do aplicativo desktop foi interrompida. Abra ou reinicie o SuperMarket Desktop.')
-      })
+  const desktopBridge = window.supermarketBridge
+  if (desktopBridge) {
+    return desktopBridge.fetch(path, {
+      method: init.method || 'GET',
+      body: typeof init.body === 'string' ? init.body : undefined,
+    }).then(({ status, body }) => new Response(body, {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    })).catch(() => {
+      throw new Error('A conexão com o Local Bridge do aplicativo desktop foi interrompida. Abra ou reinicie o SuperMarket Desktop.')
+    })
+  }
+  // Navegador puro não tem acesso ao bridge autenticado (Fase 0/C1): a
+  // sondagem abaixo só produz o diagnóstico para orientar o operador.
+  return findDesktopBridge().then(() => {
+    throw new Error('O bridge local exige a janela do aplicativo SuperMarket Desktop. Abra o aplicativo desktop para imprimir e usar o fiscal.')
   })
 }
 
 const desktopBridgePorts = [8847, 8848, 8849]
-let desktopBridgeBaseUrl: string | null = null
 let desktopBridgeDiscovery: Promise<string> | null = null
 
 function findDesktopBridge(): Promise<string> {
-  if (desktopBridgeBaseUrl) return Promise.resolve(desktopBridgeBaseUrl)
   if (desktopBridgeDiscovery) return desktopBridgeDiscovery
 
   desktopBridgeDiscovery = Promise.all(desktopBridgePorts.map(async port => {
     const controller = new AbortController()
     const timeout = window.setTimeout(() => controller.abort(), 1200)
-    const headers = new Headers()
-    if (window.supermarketBridgeToken) {
-      headers.set('X-Supermarket-Bridge-Token', window.supermarketBridgeToken)
-    }
     try {
       const baseUrl = `http://127.0.0.1:${port}`
       const response = await fetch(`${baseUrl}/health`, {
-        headers,
         signal: controller.signal,
         cache: 'no-store',
       })
+      if (response.status === 401) {
+        return { baseUrl: null, detail: `${port}: SuperMarket Desktop detectado, mas o bridge exige a janela do aplicativo desktop` }
+      }
       if (!response.ok) {
         return { baseUrl: null, detail: `${port}: HTTP ${response.status}` }
       }
       const health = await response.json() as { bridge?: string }
-      if (health.bridge === 'supermarket-desktop') {
-        return { baseUrl, detail: `${port}: SuperMarket Desktop` }
-      }
       if (health.bridge === 'legacy-peripherals') {
         return { baseUrl: null, detail: `${port}: bridge legado detectado, sem suporte fiscal` }
       }
@@ -141,13 +147,8 @@ function findDesktopBridge(): Promise<string> {
       window.clearTimeout(timeout)
     }
   })).then(availableBridges => {
-    const baseUrl = availableBridges.find(bridge => bridge.baseUrl)?.baseUrl
-    if (!baseUrl) {
-      const diagnostics = availableBridges.map(bridge => bridge.detail).join('; ')
-      throw new Error(`Bridge fiscal do SuperMarket Desktop não encontrado. Diagnóstico: ${diagnostics}. Abra o aplicativo desktop e permita o acesso à rede local no navegador.`)
-    }
-    desktopBridgeBaseUrl = baseUrl
-    return baseUrl
+    const diagnostics = availableBridges.map(bridge => bridge.detail).join('; ')
+    throw new Error(`Bridge fiscal do SuperMarket Desktop não encontrado. Diagnóstico: ${diagnostics}. Abra o aplicativo SuperMarket Desktop — impressão e fiscal funcionam na janela do aplicativo, não no navegador.`)
   }).finally(() => {
     desktopBridgeDiscovery = null
   })

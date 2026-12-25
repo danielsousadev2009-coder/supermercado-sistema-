@@ -19,6 +19,7 @@ const { promisify } = require('node:util')
 const { execFile } = require('node:child_process')
 const fiscal = require('./fiscal.cjs')
 const { createBridgeServer, startBridgeWithFallback } = require('./bridge-server.cjs')
+const { BRIDGE_ROUTES } = require('./bridge-routes.cjs')
 const {
   readDiagnosticHistory,
   saveDiagnosticReport,
@@ -972,6 +973,36 @@ function stopBridge() {
 }
 
 
+
+// Sessão do bridge para o preload (Fase 0/C1+M14): o token só é entregue ao
+// frame principal da janela principal, numa origem esperada. A página nunca
+// vê o token — quem o usa é a closure do preload.
+function isAllowedBridgeSender(event) {
+  if (!mainWindow || mainWindow.isDestroyed()) return false
+  if (event.sender !== mainWindow.webContents) return false
+  const frame = event.senderFrame
+  if (!frame || frame !== mainWindow.webContents.mainFrame) return false
+  let url
+  try {
+    url = new URL(frame.url)
+  } catch {
+    return false
+  }
+  if (url.protocol === 'file:') return true
+  return url.origin === appOrigin ||
+    url.origin === 'http://localhost:5173' ||
+    url.origin === 'http://127.0.0.1:5173'
+}
+
+ipcMain.handle('bridge:get-session', event => {
+  if (!isAllowedBridgeSender(event)) return null
+  return {
+    token: bridgeToken,
+    port: bridgeState.activeBridgePort,
+    routes: BRIDGE_ROUTES.map(route => [route.method, route.path]),
+  }
+})
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -985,8 +1016,8 @@ function createWindow() {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
+      sandbox: true,
       preload: path.join(__dirname, 'preload.cjs'),
-      additionalArguments: [`--supermarket-bridge-token=${bridgeToken}`],
     },
   })
 
@@ -1000,8 +1031,28 @@ function createWindow() {
     mainWindow.loadURL(process.env.SUPERMARKET_URL || 'https://supermercado-sistema.vercel.app')
   }
 
+  // Navegação só para origens esperadas; links externos só https no
+  // navegador padrão (Fase 0/M14).
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    let parsed
+    try {
+      parsed = new URL(url)
+    } catch {
+      event.preventDefault()
+      return
+    }
+    const allowed = parsed.protocol === 'file:' ||
+      parsed.origin === appOrigin ||
+      parsed.origin === 'http://localhost:5173' ||
+      parsed.origin === 'http://127.0.0.1:5173'
+    if (!allowed) event.preventDefault()
+  })
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url)
+    try {
+      if (new URL(url).protocol === 'https:') shell.openExternal(url)
+    } catch {
+      // URL inválida: nega sem abrir nada.
+    }
     return { action: 'deny' }
   })
 

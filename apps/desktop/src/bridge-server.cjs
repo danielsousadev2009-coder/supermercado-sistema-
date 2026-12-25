@@ -34,6 +34,24 @@ function sendJson(response, status, payload) {
 }
 
 
+// Host precisa ser o próprio bridge (127.0.0.1/localhost na porta ativa);
+// qualquer outro Host indica DNS rebinding ou proxy e é recusado.
+function isAllowedHost(host, expectedPort) {
+  if (typeof host !== 'string') return false
+  const match = /^(127\.0\.0\.1|localhost)(?::(\d{1,5}))?$/i.exec(host.trim())
+  if (!match) return false
+  if (match[2] && expectedPort && Number(match[2]) !== Number(expectedPort)) return false
+  return true
+}
+
+function isValidBridgeToken(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string' || !expected) return false
+  const providedBuffer = Buffer.from(provided)
+  const expectedBuffer = Buffer.from(expected)
+  if (providedBuffer.length !== expectedBuffer.length) return false
+  return crypto.timingSafeEqual(providedBuffer, expectedBuffer)
+}
+
 function createBridgeServer({ token, allowedOrigins, deps, state }) {
   const fiscal = deps.fiscal
   const logger = deps.logger || console
@@ -61,25 +79,32 @@ function createBridgeServer({ token, allowedOrigins, deps, state }) {
 
 
   const server = http.createServer(async (request, response) => {
+  // Fase 0/C1: Host válido (anti DNS rebinding) + Origin só como CORS +
+  // token obrigatório em todas as rotas. A única exceção é o preflight
+  // OPTIONS, que por especificação não carrega credenciais.
+  if (!isAllowedHost(request.headers.host, state.activeBridgePort)) {
+    return sendJson(response, 403, { error: 'Host não autorizado' })
+  }
   const origin = request.headers.origin
-  const originAllowed = !origin || allowedOrigins.has(origin)
-  if (!originAllowed) return sendJson(response, 403, { error: 'Origem não autorizada' })
+  if (origin && !allowedOrigins.has(origin)) {
+    return sendJson(response, 403, { error: 'Origem não autorizada' })
+  }
   response.bridgeOrigin = origin
   if (request.method === 'OPTIONS') {
     const preflightHeaders = {
-      'Access-Control-Allow-Origin': origin || '',
       'Access-Control-Allow-Headers': 'Content-Type, X-Supermarket-Bridge-Token',
       'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
       Vary: 'Origin',
     }
+    if (origin) preflightHeaders['Access-Control-Allow-Origin'] = origin
     if (request.headers['access-control-request-private-network'] === 'true') {
       preflightHeaders['Access-Control-Allow-Private-Network'] = 'true'
     }
     response.writeHead(204, preflightHeaders)
     return response.end()
   }
-  if (origin === 'null' && request.headers['x-supermarket-bridge-token'] !== token) {
-    return sendJson(response, 403, { error: 'Cliente Electron não autenticado' })
+  if (!isValidBridgeToken(request.headers['x-supermarket-bridge-token'], token)) {
+    return sendJson(response, 401, { error: 'Não autenticado' })
   }
   const url = new URL(request.url || '/', 'http://127.0.0.1')
   if (request.method === 'GET' && url.pathname === '/diagnostics/history') {
@@ -1202,4 +1227,4 @@ function startBridgeWithFallback({ ports, host = '127.0.0.1', createServer, stat
   }
 }
 
-module.exports = { createBridgeServer, startBridgeWithFallback, readJson, sendJson }
+module.exports = { createBridgeServer, startBridgeWithFallback, readJson, sendJson, isAllowedHost, isValidBridgeToken }

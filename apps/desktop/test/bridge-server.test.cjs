@@ -121,9 +121,9 @@ test('health autenticado (Origin null + token) responde identidade e porta', asy
 test('Origin null sem token ou com token errado é recusado', async t => {
   const { call } = await withBridge(t)
   const semToken = await call('/health', { headers: { Origin: 'null' } })
-  assert.equal(semToken.status, 403)
+  assert.equal(semToken.status, 401)
   const errado = await call('/health', { headers: { Origin: 'null', 'X-Supermarket-Bridge-Token': 'errado' } })
-  assert.equal(errado.status, 403)
+  assert.equal(errado.status, 401)
 })
 
 test('Origin estranha é recusada mesmo com token', async t => {
