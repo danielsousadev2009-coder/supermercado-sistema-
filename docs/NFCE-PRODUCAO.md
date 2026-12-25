@@ -29,15 +29,21 @@ durante o desenvolvimento.**
   CPF/CNPJ opcional do consumidor, teste de conexão, habilitação/bloqueio,
   emissão da venda selecionada, resultado com protocolo/chave/QR Code,
   consulta de pendentes e download do DANFE.
-- Migration `supabase/migrations/202612240009_nfce_emission.sql` (ainda **não
-  aplicada**): ambiente NFC-e próprio (`nfce_environment`, sem liberar NF-e 55
-  em produção), RPCs `set_nfce_emission_enabled`, `reserve_nfce_document` e
-  `record_nfce_result`, trava no banco (`guard_nfce_emission`) e índices
-  anti-duplicidade. Autorização só é registrada via edge function
-  (`service_role`), com atestação assinada pelo certificado (versão 2).
-- Edge function `nfe-authorized-result` generalizada: aceita atestação v1
-  (NF-e 55 homologação, comportamento histórico) e v2 (NFC-e 65 em
-  homologação ou produção). Precisa ser **reimplantada**.
+- Migrations `202612240009_nfce_emission.sql` e
+  `202612250010_fase1_integridade_fiscal.sql` (ainda **não aplicadas**,
+  aplicar nessa ordem): ambiente NFC-e próprio, contadores de numeração por
+  ambiente, unicidade fiscal por venda, snapshot da venda na reserva,
+  reciclagem de número rejeitado/não transmitido (denegado nunca recicla),
+  série travada após uso, trava de perfil tributário confirmado em produção
+  e fim do legado Vault/bucket de certificado. Detalhes em `docs/FASE-1.md`.
+- O bridge só emite para reserva validada no banco (venda, totais, série,
+  número, ambiente, CNPJ, CRT e perfil conferem) e persiste chave/XML
+  assinado/QR Code **antes** de transmitir; produção ainda exige confirmação
+  em diálogo nativo do desktop.
+- Edge function `nfe-authorized-result`: atestação v3 com cadeia ICP-Brasil
+  validada até a AC Raiz Brasileira é obrigatória em produção (v1/v2 só em
+  homologação). Documento autorizado nasce **não reconciliado** até consulta
+  direta à SEFAZ/DF-e confirmar. Precisa ser **reimplantada**.
 
 ## Travas de produção (todas precisam passar)
 
@@ -51,6 +57,9 @@ durante o desenvolvimento.**
 5. CSC + identificador do CSC salvos localmente (criptografados pelo SO,
    nunca enviados ao Supabase nem registrados em log).
 6. Numeração reservada atomicamente no Supabase antes da transmissão.
+7. Perfil tributário de todos os itens confirmado (`tax_confirmed_by/at`) e
+   CEST definido — exigido na tela, no bridge e no banco.
+8. Confirmação nativa no aplicativo desktop no momento da emissão.
 
 ## Pré-requisitos da loja (confirmados para a loja atual)
 
@@ -64,16 +73,18 @@ segredo.
 
 ## Passo a passo para a primeira emissão real
 
-1. Aplicar a migration `202612240009_nfce_emission.sql` no Supabase
-   (SQL Editor ou CLI) e reimplantar a edge function
-   `nfe-authorized-result`.
+1. Com backup e conferência prévia de duplicidades/legado, aplicar as
+   migrations `202612240009_nfce_emission.sql` e
+   `202612250010_fase1_integridade_fiscal.sql`, nessa ordem, e reimplantar a
+   edge function `nfe-authorized-result`.
 2. Atualizar o SuperMarket Desktop na máquina da loja com este código.
 3. Conferir dados do emitente (CNPJ, IE, endereço, UF MA, código IBGE do
    município), CRT e perfis tributários de venda de cada produto
    (NCM, CFOP 5xxx, origem, ICMS CST/CSOSN, PIS/COFINS, CEST quando aplicável)
    **validados com o contador**.
-4. Definir série e próximo número da NFC-e (numeração própria, separada da
-   NF-e 55; nunca reutilizar número já consumido).
+4. Definir série e próximo número da NFC-e **por ambiente** (homologação e
+   produção têm contadores separados; série trava após o primeiro uso e o
+   próximo número não retrocede sobre numeração consumida).
 5. Salvar certificado A1 e CSC no desktop da loja.
 6. Na tela fiscal, selecionar **produção**, marcar a confirmação e clicar em
    **Testar conexão SEFAZ NFC-e**. Isso chama o status do serviço modelo 65
@@ -91,8 +102,8 @@ homologação antes, para validar XML, QR Code e impressão sem valor fiscal.
 ## Erros e o que fazer
 
 - **Rejeição (ex.: cStat 215, 539):** a nota não foi autorizada e a numeração
-  não foi consumida pela SEFAZ; corrija a causa e emita novamente (nova
-  reserva).
+  não foi consumida; corrija a causa e emita novamente — o número rejeitado
+  é reciclado automaticamente na próxima reserva da mesma série/ambiente.
 - **Denegação (110, 301, 302, 303):** numeração consumida; não retransmita.
   Regularize a situação cadastral do emitente/destinatário.
 - **cStat 150 (autorizada fora de prazo), timeout ou resposta incerta:** não

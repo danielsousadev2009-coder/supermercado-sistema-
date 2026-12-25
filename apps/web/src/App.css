@@ -136,3 +136,27 @@ main { margin-left:125px; width:calc(100% - 125px); min-height:100vh }.online{he
     grid-template-columns: 1fr;
   }
 }
+.import-note{font-size:9px;line-height:1.55;color:#68766f;margin:10px 0 0}
+.import-preview{display:flex;flex-direction:column;gap:4px;text-align:left}
+.import-preview small{color:#68766f}
+.import-errors{display:flex;flex-direction:column;gap:3px;margin-top:8px;font-size:9px;color:#b06f16;text-align:left}
+.product-thumbnail.placeholder{flex-direction:column;gap:1px;text-align:center;padding:2px}
+.product-thumbnail.placeholder strong{font-size:11px;line-height:1}
+.product-thumbnail.placeholder small{font-size:6.5px;line-height:1.1;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.product-thumbnail.large{width:100%;height:84px;flex:none;border-radius:8px}
+.product-thumbnail.large img{object-fit:cover}
+.product-thumbnail.large.placeholder strong{font-size:26px}
+.product-thumbnail.large.placeholder small{font-size:8px}
+.pdv-product-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));gap:10px;align-content:start}
+.pdv-product-list>button{height:auto;min-height:0;border:1px solid #e3ebe6;border-radius:10px;display:flex;flex-direction:column;align-items:stretch;gap:7px;padding:9px;text-align:left;transition:border-color .15s,box-shadow .15s}
+.pdv-product-list>button:hover{border-color:#087c52;box-shadow:0 4px 14px rgba(8,124,82,.12)}
+.pdv-product-list>button strong{font-size:11px;line-height:1.3}
+.pdv-product-list>button small{font-size:9px}
+.pdv-product-list>button b{font-size:13px;margin-top:auto}
+.product-image-field{display:flex;flex-direction:column;gap:6px;font-size:9.5px;font-weight:600;color:#526159}
+.product-image-row{display:flex;gap:12px;align-items:center}
+.product-image-row .product-thumbnail.large{width:96px;height:84px;flex:0 0 96px}
+.product-image-actions{display:flex;flex-direction:column;gap:7px;align-items:flex-start}
+.product-image-actions small{font-weight:400;color:#87928c;font-size:8.5px;line-height:1.45}
+.product-image-actions .secondary-button{cursor:pointer}
+.product-image-actions .danger{color:#cf5555}

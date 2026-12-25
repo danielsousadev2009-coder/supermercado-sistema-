@@ -19,6 +19,8 @@ const BRIDGE_ROUTES = Object.freeze([
   ['POST', '/fiscal/nfe/emit'],
   ['POST', '/fiscal/nfe/consult'],
   ['POST', '/fiscal/nfe/distribute'],
+  ['POST', '/fiscal/nfe/manifest'],
+  ['POST', '/fiscal/danfe'],
   ['GET', '/fiscal/nfce/csc/status'],
   ['POST', '/fiscal/nfce/csc/configure'],
   ['POST', '/fiscal/nfce/csc/clear'],

@@ -1,6 +1,7 @@
 import { createClient } from 'npm:@supabase/supabase-js@2'
 import { verificarAssinatura } from 'npm:@brasil-fiscal/nfe@2.0.9'
 import forge from 'npm:node-forge@1.3.1'
+import { verifyCertificateChain } from './chain.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -9,7 +10,7 @@ const corsHeaders = {
 }
 
 type AuthorizationPayload = {
-  version: 1 | 2
+  version: 1 | 2 | 3
   documentId: string
   documentType?: 'nfe' | 'nfce'
   environment: 'homologacao' | 'producao'
@@ -21,10 +22,11 @@ type AuthorizationPayload = {
   authorizedXml: string
   danfeSha256: string
   qrCode?: string | null
+  certificateChain?: string[]
 }
 
 function payloadDocumentType(payload: AuthorizationPayload): 'nfe' | 'nfce' {
-  return payload.version === 2 ? (payload.documentType ?? 'nfe') : 'nfe'
+  return payload.version >= 2 ? (payload.documentType ?? 'nfe') : 'nfe'
 }
 
 function response(status: number, body: Record<string, unknown>) {
@@ -64,7 +66,7 @@ function validAccessKey(key: string) {
 async function verifyIssuerAttestation(
   payload: AuthorizationPayload,
   signature: string,
-): Promise<string> {
+): Promise<{ certificateCnpj: string; chainVerified: boolean }> {
   const certificateBase64 = /<X509Certificate>([\s\S]*?)<\/X509Certificate>/
     .exec(payload.signedXml)?.[1]?.replace(/\s/g, '')
   if (!certificateBase64) throw new Error('O XML assinado não contém o certificado do emitente.')
@@ -74,11 +76,16 @@ async function verifyIssuerAttestation(
     forge.asn1.fromDer(certificateDer),
   )
   const commonName = String(certificate.subject.getField('CN')?.value ?? '')
-  const issuerName = certificate.issuer.attributes.map(attribute => String(attribute.value)).join(' ')
   const certificateCnpj = /(\d{14})\s*$/.exec(commonName)?.[1]
   if (!certificateCnpj) throw new Error('O certificado da atestação não identifica um CNPJ.')
-  if (!issuerName.includes('ICP-Brasil')) {
-    throw new Error('O certificado da atestação não pertence à cadeia ICP-Brasil.')
+  // C9: nome do emissor nao prova nada. Producao exige atestacao v3 com a
+  // cadeia validada ate a AC Raiz Brasileira; v1/v2 so em homologacao.
+  let chainVerified = false
+  if (payload.version === 3) {
+    verifyCertificateChain(forge, certificate, payload.certificateChain ?? [])
+    chainVerified = true
+  } else if (payload.environment === 'producao') {
+    throw new Error('Produção exige atestação v3 com cadeia ICP-Brasil validada.')
   }
   const now = new Date()
   if (now < certificate.validity.notBefore || now > certificate.validity.notAfter) {
@@ -106,7 +113,7 @@ async function verifyIssuerAttestation(
   if (!verified) {
     throw new Error('A assinatura da atestação local não confere.')
   }
-  return certificateCnpj
+  return { certificateCnpj, chainVerified }
 }
 
 function validatePayload(
@@ -117,7 +124,8 @@ function validatePayload(
   const documentType = payloadDocumentType(payload)
   const expectedModel = documentType === 'nfce' ? '65' : '55'
   const expectedTpAmb = payload.environment === 'producao' ? '1' : '2'
-  if (![1, 2].includes(payload.version) ||
+  if (![1, 2, 3].includes(payload.version) ||
+      (payload.environment === 'producao' && payload.version !== 3) ||
       (payload.version === 1 && payload.environment !== 'homologacao') ||
       !['homologacao', 'producao'].includes(payload.environment) ||
       !['nfe', 'nfce'].includes(documentType) ||
@@ -224,7 +232,23 @@ Deno.serve(async request => {
     return response(400, { error: 'XML ou assinatura da atestação inválidos.' })
   }
 
-  const expectedPayloadKeys = payload.version === 2
+  const expectedPayloadKeys = payload.version === 3
+    ? [
+      'accessKey',
+      'authorizedAt',
+      'authorizedXml',
+      'certificateChain',
+      'danfeSha256',
+      'documentId',
+      'documentType',
+      'environment',
+      'protocol',
+      'qrCode',
+      'sefazStatus',
+      'signedXml',
+      'version',
+    ]
+    : payload.version === 2
     ? [
       'accessKey',
       'authorizedAt',
@@ -282,7 +306,7 @@ Deno.serve(async request => {
   if (storeError || !store?.cnpj) return response(400, { error: 'CNPJ do estabelecimento não está configurado.' })
 
   try {
-    const certificateCnpj = await verifyIssuerAttestation(payload, signature)
+    const { certificateCnpj, chainVerified } = await verifyIssuerAttestation(payload, signature)
     validatePayload(payload, certificateCnpj, {
       cnpj: store.cnpj,
       series: document.series,
@@ -327,7 +351,9 @@ Deno.serve(async request => {
       p_xml_signed: payload.signedXml,
       p_xml_authorized: payload.authorizedXml,
       p_sefaz_status: payload.sefazStatus,
-      p_sefaz_message: 'Autorização confirmada pelo processo fiscal local e atestação validada.',
+      p_sefaz_message: chainVerified
+        ? 'Autorização atestada pelo processo fiscal local com cadeia ICP-Brasil validada; reconciliação com a SEFAZ pendente.'
+        : 'Autorização atestada pelo processo fiscal local (homologação, sem cadeia validada); reconciliação com a SEFAZ pendente.',
       p_danfe_storage_path: `${basePath}/danfe.pdf`,
       p_authorized_at: payload.authorizedAt,
       p_authorization_attestation_hash: attestationHash,
@@ -341,6 +367,10 @@ Deno.serve(async request => {
       status: 'authorized',
       accessKey: payload.accessKey,
       protocol: payload.protocol,
+      // Atestacao nao e prova de autorizacao: so a consulta direta a
+      // SEFAZ/DF-e reconcilia o documento.
+      reconciliation_status: 'not_reconciled',
+      chain_verified: chainVerified,
     })
   } catch (error) {
     return response(422, {

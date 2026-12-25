@@ -33,6 +33,23 @@ alter table public.fiscal_configurations
   add constraint fiscal_configurations_nfce_authorization_mode_check
     check (nfce_authorization_mode in ('blocked', 'homologacao', 'producao'));
 
+-- Fase 1: denegacao e estado de reconciliacao (detalhes em 202612250010).
+alter table public.fiscal_documents
+  add column if not exists sale_snapshot jsonb,
+  add column if not exists reconciliation_status text not null default 'not_reconciled'
+    check (reconciliation_status in ('not_reconciled', 'reconciled')),
+  add column if not exists reconciled_at timestamptz,
+  add column if not exists reconciliation_source text;
+
+alter table public.fiscal_documents
+  drop constraint if exists fiscal_documents_status_check;
+alter table public.fiscal_documents
+  add constraint fiscal_documents_status_check
+  check (status in (
+    'pending', 'transmitting', 'authorized', 'rejected', 'denied',
+    'cancelled', 'contingency', 'not_transmitted'
+  ));
+
 create unique index if not exists fiscal_documents_nfce_access_key_unique
   on public.fiscal_documents(access_key)
   where document_type = 'nfce' and access_key is not null;
@@ -273,7 +290,7 @@ declare
   v_expected_digit integer;
   v_index integer;
 begin
-  if p_status is null or p_status not in ('authorized', 'rejected', 'transmitting', 'not_transmitted') then
+  if p_status is null or p_status not in ('authorized', 'rejected', 'denied', 'transmitting', 'not_transmitted') then
     raise exception 'Situacao NFC-e invalida';
   end if;
 
@@ -392,9 +409,16 @@ begin
        ) then
       raise exception 'XML ou DANFE nao encontrado no armazenamento fiscal';
     end if;
+  elsif p_status = 'denied' then
+    if p_sefaz_status is null or p_sefaz_status not in ('110', '301', '302', '303') or
+       p_protocol is not null or p_xml_authorized is not null or
+       p_danfe_storage_path is not null or
+       p_authorization_attestation_hash is not null or p_danfe_sha256 is not null then
+      raise exception 'Retorno denegado contem dados de autorizacao invalidos';
+    end if;
   elsif p_status = 'rejected' then
     if p_sefaz_status is null or p_sefaz_status !~ '^[0-9]{3}$' or
-       p_sefaz_status in ('100', '150') or p_protocol is not null or
+       p_sefaz_status in ('100', '150', '110', '301', '302', '303') or p_protocol is not null or
        p_xml_authorized is not null or p_danfe_storage_path is not null or
        p_authorization_attestation_hash is not null or p_danfe_sha256 is not null then
       raise exception 'Retorno rejeitado contem dados de autorizacao invalidos';
@@ -419,7 +443,7 @@ begin
       end,
       sefaz_status = p_sefaz_status,
       sefaz_message = p_sefaz_message,
-      sefaz_error_code = case when p_status = 'rejected' then p_sefaz_status else null end,
+      sefaz_error_code = case when p_status in ('rejected', 'denied') then p_sefaz_status else null end,
       danfe_storage_path = case when p_status = 'authorized' then p_danfe_storage_path else null end,
       authorization_attestation_hash = case
         when p_status = 'authorized' then p_authorization_attestation_hash else null
@@ -432,7 +456,10 @@ begin
       authorized_at = case
         when p_status = 'authorized' then coalesce(p_authorized_at, now())
         else null
-      end
+      end,
+      reconciliation_status = 'not_reconciled',
+      reconciled_at = null,
+      reconciliation_source = null
   where id = p_document_id;
 end;
 $$;
@@ -480,62 +507,8 @@ before insert on public.fiscal_documents
 for each row
 execute function public.guard_nfce_emission();
 
--- create_pending_nfce legado: CSC e A1 sao locais ao desktop; nao exigir mais
--- segredo no Vault nem caminho de certificado no Supabase.
-create or replace function public.create_pending_nfce(p_sale_id uuid)
-returns uuid
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  v_store_id uuid;
-  v_config record;
-  v_document_id uuid;
-begin
-  v_store_id := public.current_store_id();
-  if v_store_id is null then
-    raise exception 'Estabelecimento nao encontrado';
-  end if;
-  if not exists (
-    select 1 from public.sales
-    where id = p_sale_id and store_id = v_store_id
-  ) then
-    raise exception 'Venda nao encontrada';
-  end if;
-
-  select * into v_config
-  from public.fiscal_configurations
-  where store_id = v_store_id
-  for update;
-
-  if v_config.nfce_enabled is not true
-     or v_config.nfce_environment <> 'homologacao'
-     or v_config.nfce_authorization_mode <> 'homologacao' then
-    return null;
-  end if;
-
-  insert into public.fiscal_documents(
-    store_id, sale_id, document_type, environment,
-    status, series, number, xml_signature_status, sefaz_status
-  )
-  values (
-    v_store_id, p_sale_id, 'nfce', 'homologacao',
-    'pending', v_config.nfce_series, v_config.nfce_next_number,
-    'not_signed', 'not_transmitted'
-  )
-  returning id into v_document_id;
-
-  update public.fiscal_configurations
-  set nfce_next_number = nfce_next_number + 1,
-      updated_at = now()
-  where store_id = v_store_id;
-
-  return v_document_id;
-end;
-$$;
-
-revoke all on function public.create_pending_nfce(uuid) from public, anon, service_role;
-grant execute on function public.create_pending_nfce(uuid) to authenticated;
+-- C12 (Fase 1): create_pending_nfce legado foi removido. Ele consumia
+-- numeracao sem guardas; a unica reserva valida e reserve_nfce_document.
+drop function if exists public.create_pending_nfce(uuid);
 
 notify pgrst, 'reload schema';

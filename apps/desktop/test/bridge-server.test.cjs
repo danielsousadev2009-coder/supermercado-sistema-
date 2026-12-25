@@ -29,7 +29,7 @@ function makeDeps(overrides = {}) {
       }),
       validateNfceConnectionRequest: body => ({ valid: true, cnpj: CNPJ, uf: 'MA', environment: body.environment || 'homologacao' }),
       testNfceConnection: record('fiscal.testNfceConnection', { success: true, status: '107', message: 'ok' }),
-      buildNfcePayload: () => ({ valid: true, nfce: {}, cnpj: CNPJ, environment: 'homologacao', uf: 'MA' }),
+      buildNfcePayload: () => ({ valid: true, nfce: {}, cnpj: CNPJ, environment: 'homologacao', uf: 'MA', serie: 1, numero: 1 }),
       validateNfceRequest: () => ({ valid: true }),
       emitNfce: record('fiscal.emitNfce', { success: true, status: 'authorized', accessKey: '1'.repeat(44) }),
       classifyNfeConnectionError: () => 'network',
@@ -55,6 +55,27 @@ function makeDeps(overrides = {}) {
     storeAuthorizedNfeDocuments: record('storeAuthorizedNfeDocuments', {}),
     storeNfeSignatureDiagnostic: record('storeNfeSignatureDiagnostic', {}),
     execFileAsync: record('execFileAsync', { stdout: '' }),
+    // Fase 1: reserva validada no banco (mock) antes de emitir.
+    reservationClientFactory: () => ({
+      getReservation: async documentId => ({
+        document_id: documentId,
+        sale_id: '123e4567-e89b-42d3-a456-426614174001',
+        document_type: 'nfce',
+        environment: 'homologacao',
+        status: 'transmitting',
+        series: 1,
+        number: 1,
+        store_cnpj: CNPJ,
+        crt: '1',
+        tax_confirmed: true,
+        sale_snapshot: {
+          sale: { id: '123e4567-e89b-42d3-a456-426614174001', status: 'completed', total: 10 },
+          items: [{ total: 10 }],
+          payments: [{ amount: 10 }],
+        },
+      }),
+      attachSignedXml: async () => {},
+    }),
     spawnProcess: () => { throw new Error('spawn não deveria ser chamado neste teste') },
     appInfo: {
       platform: 'win32',
@@ -239,7 +260,14 @@ test('NFC-e status/authorize repassam ao fiscal mockado com CSC local', async t 
 
   const authorize = await fixture.authed('/fiscal/nfce/authorize', {
     method: 'POST',
-    body: { documentId: '123e4567-e89b-42d3-a456-426614174000', configuration: { environment: 'homologacao' } },
+    body: {
+      documentId: '123e4567-e89b-42d3-a456-426614174000',
+      configuration: { environment: 'homologacao', crt: '1' },
+      sale: {
+        id: '123e4567-e89b-42d3-a456-426614174001', total: 10,
+        items: [{ total: 10 }], payments: [{ amount: 10 }],
+      },
+    },
   })
   assert.equal(authorize.status, 200)
   const emit = fixture.calls.find(call => call.name === 'fiscal.emitNfce')

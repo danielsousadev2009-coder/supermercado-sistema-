@@ -206,7 +206,7 @@ test('allows homologation DFe sync without CSC and normalizes its NSU cursor', (
   assert.equal(result.ultNSU, '000000000000012')
 })
 
-test('rejects production, unsupported UF, and malformed DFe cursors', () => {
+test('Fase 2: DF-e em produção exige confirmação; UF e cursor validados', () => {
   const base = {
     environment: 'homologacao',
     cnpj: validRequest.cnpj,
@@ -216,11 +216,16 @@ test('rejects production, unsupported UF, and malformed DFe cursors', () => {
     ultNSU: '000000000000012',
   }
   const production = validateNfeDistributionRequest({ ...base, environment: 'producao' })
-  const unsupportedUf = validateNfeDistributionRequest({ ...base, uf: 'PI' })
+  const productionConfirmed = validateNfeDistributionRequest({
+    ...base, environment: 'producao', productionConfirmed: true,
+  })
+  const invalidUf = validateNfeDistributionRequest({ ...base, uf: 'M' })
   const malformedNsu = validateNfeDistributionRequest({ ...base, ultNSU: '12x' })
 
   assert.equal(production.valid, false)
-  assert.equal(unsupportedUf.valid, false)
+  assert.match(production.error, /confirmação explícita/)
+  assert.equal(productionConfirmed.valid, true)
+  assert.equal(invalidUf.valid, false)
   assert.equal(malformedNsu.valid, false)
 })
 

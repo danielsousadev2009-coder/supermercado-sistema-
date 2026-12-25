@@ -5,6 +5,10 @@
 // processo principal vive em `state` (passado por referência).
 const crypto = require('node:crypto')
 const http = require('node:http')
+const {
+  createSupabaseReservationClient,
+  validateReservationAgainstPayload,
+} = require('./fiscal-reservation.cjs')
 
 function readJson(request) {
   return new Promise((resolve, reject) => {
@@ -55,6 +59,39 @@ function isValidBridgeToken(provided, expected) {
 function createBridgeServer({ token, allowedOrigins, deps, state }) {
   const fiscal = deps.fiscal
   const logger = deps.logger || console
+
+
+  // Fase 1: o bridge so emite para reserva validada no banco. A sessao
+  // Supabase vem da pagina (proprietario logado) e nunca e logada.
+  async function validateFiscalReservation(body, expected) {
+    const client = deps.reservationClientFactory
+      ? deps.reservationClientFactory(body.supabase)
+      : createSupabaseReservationClient(body.supabase, { fetchFn: deps.fetchFn })
+    const reservation = await client.getReservation(expected.documentId)
+    const validation = validateReservationAgainstPayload(reservation, expected)
+    if (!validation.valid) {
+      const error = new Error(
+        `Reserva fiscal divergente: ${validation.errors.join('; ')}. Nenhuma nota foi transmitida.`,
+      )
+      error.statusCode = 409
+      error.reservationErrors = validation.errors
+      throw error
+    }
+    return { client, reservation }
+  }
+
+  function saleExpectations(body) {
+    const sale = body.sale && typeof body.sale === 'object' ? body.sale : {}
+    const items = Array.isArray(sale.items) ? sale.items : []
+    const payments = Array.isArray(sale.payments) ? sale.payments : []
+    return {
+      saleId: sale.id || null,
+      saleTotal: Number(sale.total),
+      itemsCount: items.length,
+      itemsTotal: items.reduce((sum, item) => sum + Number(item.total || 0), 0),
+      paymentsTotal: payments.reduce((sum, payment) => sum + Number(payment.amount || 0), 0),
+    }
+  }
 
   function nfeConnectionFailureDiagnostic(errorCategory, sefazStatus = null, knownCertificateStatus = null) {
     const certificateStatus = knownCertificateStatus || (errorCategory === 'certificate'
@@ -529,22 +566,49 @@ function createBridgeServer({ token, allowedOrigins, deps, state }) {
       }
 
       const provider = fiscal.createNfeDistributionProvider()
-      const result = await provider.consultarDFe({
-        config: {
-          model: 'nfe-distribuicao',
-          cnpj: requestValidation.cnpj,
-          uf: requestValidation.uf,
+      const config = {
+        model: 'nfe-distribuicao',
+        cnpj: requestValidation.cnpj,
+        uf: requestValidation.uf,
+        environment: requestValidation.environment,
+        certificadoBase64: localCertificate.certificateBase64,
+        certificadoSenha: localCertificate.password,
+      }
+      // Fase 2: por chave baixa o XML completo de uma nota (após ciência);
+      // por NSU pagina os documentos novos. Itens vão enriquecidos com os
+      // dados interpretados para a web gravar nota e itens já preenchidos.
+      if (requestValidation.mode === 'chave') {
+        const item = await provider.consultarPorChave({
+          config,
+          chaveNfe: requestValidation.accessKey,
+        })
+        const itens = item ? [fiscal.dfeEntry.enrichDistributionItem(item)] : []
+        return sendJson(response, 200, {
+          success: true,
           environment: requestValidation.environment,
-          certificadoBase64: localCertificate.certificateBase64,
-          certificadoSenha: localCertificate.password,
-        },
+          mode: 'chave',
+          cStat: itens.length ? '138' : '137',
+          message: itens.length
+            ? 'XML da nota baixado da SEFAZ.'
+            : 'A SEFAZ ainda não liberou o XML completo desta nota. Dê ciência da operação e tente de novo em alguns minutos.',
+          itens,
+        })
+      }
+      const result = await provider.consultarDFe({
+        config,
         ultNSU: requestValidation.ultNSU,
         filtros: { modelo: '55' },
       })
+      const classification = fiscal.dfeEntry.classifyDistributionPage(result)
       return sendJson(response, 200, {
         success: true,
         environment: requestValidation.environment,
+        mode: 'nsu',
         ...result,
+        itens: (result.itens || []).map(item => fiscal.dfeEntry.enrichDistributionItem(item)),
+        cStat: classification.cStat,
+        cooldownMs: classification.cooldownMs,
+        message: classification.message,
       })
     } catch (error) {
       logger.error('[Fiscal DF-e distribution]', error)
@@ -552,6 +616,90 @@ function createBridgeServer({ token, allowedOrigins, deps, state }) {
         success: false,
         status: 'distribution_failed',
         error: error instanceof Error ? error.message : 'Falha ao consultar documentos na SEFAZ.',
+      })
+    }
+  }
+  // Fase 2: manifestação do destinatário. Evento fiscal assinado com o A1
+  // local; só por ação explícita da tela (a web nunca chama sozinha, exceto
+  // ciência quando a usuária clica em baixar o XML completo).
+  if (request.method === 'POST' && url.pathname === '/fiscal/nfe/manifest') {
+    try {
+      const body = await readJson(request)
+      const requestValidation = fiscal.dfeEntry.validateManifestationRequest(body)
+      if (!requestValidation.valid) {
+        return sendJson(response, 400, {
+          success: false,
+          status: 'blocked',
+          error: requestValidation.error,
+        })
+      }
+      const localCertificate = await deps.loadLocalNfeCertificate()
+      if (!localCertificate) {
+        return sendJson(response, 400, {
+          success: false,
+          status: 'invalid_certificate',
+          error: 'Configure o certificado A1 criptografado neste aplicativo antes de manifestar.',
+        })
+      }
+      const certificate = fiscal.validateCertificate(localCertificate.certificateBase64, localCertificate.password)
+      if (!certificate.valid || !certificate.hasCnpj) {
+        return sendJson(response, 400, {
+          success: false,
+          status: 'invalid_certificate',
+          error: 'Informe um certificado A1 válido que contenha o CNPJ da loja.',
+          details: certificate.errors,
+        })
+      }
+      if (certificate.cnpj && certificate.cnpj.replace(/\D/g, '') !== requestValidation.cnpj) {
+        return sendJson(response, 400, {
+          success: false,
+          status: 'invalid_certificate',
+          error: 'O CNPJ do certificado não corresponde ao CNPJ da loja.',
+        })
+      }
+      const result = await fiscal.manifestIncomingNfe({
+        environment: requestValidation.environment,
+        type: requestValidation.type,
+        accessKey: requestValidation.accessKey,
+        cnpj: requestValidation.cnpj,
+        justification: requestValidation.justification,
+        certificadoBase64: localCertificate.certificateBase64,
+        certificadoSenha: localCertificate.password,
+      })
+      return sendJson(response, 200, {
+        success: true,
+        environment: requestValidation.environment,
+        type: requestValidation.type,
+        ...result,
+      })
+    } catch (error) {
+      logger.error('[Fiscal DF-e manifestation]', error)
+      return sendJson(response, 502, {
+        success: false,
+        status: 'manifestation_failed',
+        error: error instanceof Error ? error.message : 'Falha ao manifestar a nota na SEFAZ.',
+      })
+    }
+  }
+  // DANFE em PDF a partir do XML guardado (entrada DF-e ou nota emitida).
+  // Geração local: sem certificado, sem SEFAZ, sem consumir numeração.
+  if (request.method === 'POST' && url.pathname === '/fiscal/danfe') {
+    try {
+      const body = await readJson(request)
+      const result = await fiscal.generateDanfePdf({
+        xml: body?.xml,
+        accessKey: body?.accessKey,
+      })
+      if (!result.success) {
+        return sendJson(response, 400, result)
+      }
+      return sendJson(response, 200, result)
+    } catch (error) {
+      logger.error('[Fiscal DANFE]', error)
+      return sendJson(response, 502, {
+        success: false,
+        status: 'danfe_failed',
+        error: error instanceof Error ? error.message : 'Falha ao gerar o DANFE em PDF.',
       })
     }
   }
@@ -778,12 +926,26 @@ function createBridgeServer({ token, allowedOrigins, deps, state }) {
           error: 'O certificado A1 local não corresponde ao CNPJ emitente.',
         })
       }
+      const { client: reservationClient } = await validateFiscalReservation(body, {
+        documentId,
+        documentType: 'nfe',
+        environment: 'homologacao',
+        series: built.nfe.identificacao.serie,
+        number: built.nfe.identificacao.numero,
+        cnpj: built.cnpj,
+        crt: body.configuration?.crt,
+        ...saleExpectations(body),
+      })
       const result = await fiscal.emitNfeHomologation({
         nfe: built.nfe,
         documentId,
         certificadoBase64: localCertificate.certificateBase64,
         certificadoSenha: localCertificate.password,
         cnpj: built.cnpj,
+        deps: {
+          onSignedXml: ({ signedXml, accessKey, qrCode }) =>
+            reservationClient.attachSignedXml({ documentId, accessKey, signedXml, qrCode }),
+        },
       })
       if (!result.success) {
         return sendJson(response, result.status === 'rejected' ? 422 : 502, result)
@@ -798,7 +960,7 @@ function createBridgeServer({ token, allowedOrigins, deps, state }) {
       return sendJson(response, 200, result)
     } catch (error) {
       logger.error('[Fiscal NF-e emission]', error instanceof Error ? error.message : 'Falha inesperada.')
-      return sendJson(response, 400, {
+      return sendJson(response, error.statusCode || 400, {
         success: false,
         status: 'not_transmitted',
         model: '55',
@@ -985,6 +1147,35 @@ function createBridgeServer({ token, allowedOrigins, deps, state }) {
           error: 'Configure o CSC da NFC-e neste computador antes de emitir.',
         })
       }
+      const { client: reservationClient, reservation } = await validateFiscalReservation(body, {
+        documentId,
+        documentType: 'nfce',
+        environment: built.environment,
+        series: built.serie,
+        number: built.numero,
+        cnpj: built.cnpj,
+        crt: body.configuration?.crt,
+        ...saleExpectations(body),
+      })
+      if (built.environment === 'producao' && deps.confirmProductionEmission) {
+        const confirmed = await deps.confirmProductionEmission({
+          model: '65',
+          series: built.serie,
+          number: built.numero,
+          saleTotal: reservation.sale_snapshot?.sale?.total ?? body.sale?.total,
+          cnpj: built.cnpj,
+        })
+        if (!confirmed) {
+          return sendJson(response, 200, {
+            success: false,
+            status: 'not_transmitted',
+            model: '65',
+            environment: built.environment,
+            error: 'Emissão de produção não confirmada no aplicativo desktop; nenhuma nota foi transmitida.',
+            numberMayHaveBeenConsumed: false,
+          })
+        }
+      }
       const result = await fiscal.emitNfce({
         nfce: built.nfce,
         documentId,
@@ -996,6 +1187,10 @@ function createBridgeServer({ token, allowedOrigins, deps, state }) {
         certificadoBase64: localCertificate.certificateBase64,
         certificadoSenha: localCertificate.password,
         cnpj: built.cnpj,
+        deps: {
+          onSignedXml: ({ signedXml, accessKey, qrCode }) =>
+            reservationClient.attachSignedXml({ documentId, accessKey, signedXml, qrCode }),
+        },
       })
       if (!result.success) {
         return sendJson(
@@ -1014,7 +1209,7 @@ function createBridgeServer({ token, allowedOrigins, deps, state }) {
       return sendJson(response, 200, result)
     } catch (error) {
       logger.error('[Fiscal NFC-e emission]', error instanceof Error ? error.message : 'Falha inesperada.')
-      return sendJson(response, 400, {
+      return sendJson(response, error.statusCode || 400, {
         success: false,
         status: 'not_transmitted',
         model: '65',
@@ -1062,6 +1257,15 @@ function createBridgeServer({ token, allowedOrigins, deps, state }) {
           error: 'O certificado A1 local não corresponde ao CNPJ da chave informada.',
         })
       }
+      await validateFiscalReservation(body, {
+        documentId,
+        documentType: 'nfce',
+        environment: body.environment === 'producao' ? 'producao' : 'homologacao',
+        series: Number(accessKey.slice(22, 25)),
+        number: Number(accessKey.slice(25, 34)),
+        cnpj: accessKey.slice(6, 20),
+        accessKey,
+      })
       const csc = await deps.loadLocalNfceCsc()
       const result = await fiscal.consultNfce({
         accessKey,

@@ -913,9 +913,32 @@ async function printWindowsText(printerName, text) {
 // aqui o processo principal só monta as dependências reais e o ciclo de vida.
 let bridge = null
 
+// Fase 1: confirmacao nativa (fora da pagina) antes de transmitir NFC-e de
+// producao. Mesmo com a pagina comprometida, a emissao exige clique humano
+// no aplicativo desktop.
+async function confirmProductionEmission({ model, series, number, saleTotal, cnpj }) {
+  const total = Number(saleTotal)
+  const { response } = await dialog.showMessageBox(mainWindow || undefined, {
+    type: 'warning',
+    buttons: ['Cancelar', 'Emitir em produção'],
+    defaultId: 0,
+    cancelId: 0,
+    title: 'Confirmar NFC-e de produção',
+    message: `Emitir NFC-e modelo ${model} série ${series} número ${number} em PRODUÇÃO?`,
+    detail:
+      `Emitente CNPJ ${cnpj}. ` +
+      (Number.isFinite(total)
+        ? `Valor da venda: ${total.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}. `
+        : '') +
+      'A nota terá valor fiscal real e a numeração será consumida.',
+  })
+  return response === 1
+}
+
 function buildBridgeDeps() {
   return {
     fiscal,
+    confirmProductionEmission,
     readDiagnosticHistory,
     saveDiagnosticReport,
     sanitizeReport,

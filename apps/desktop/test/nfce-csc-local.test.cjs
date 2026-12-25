@@ -13,7 +13,10 @@ test('NFC-e CSC is prepared locally and not sent to Supabase', () => {
   assert.match(main, /\/fiscal\/nfce\/csc\/status/)
   assert.match(main, /\/fiscal\/nfce\/csc\/configure/)
   assert.match(main, /safeStorage\.encryptString/)
-  assert.doesNotMatch(main, /supabase.*csc|csc.*supabase/is)
+  // Fase 1: a sessao Supabase valida a reserva, mas o CSC nunca entra nela
+  // nem em RPC alguma — ele so e lido do armazenamento local.
+  assert.doesNotMatch(main, /csc[^\n]*(supabase|rpc\()|(supabase|rpc\()[^\n]*csc/i)
+  assert.match(main, /loadLocalNfceCsc/)
 })
 
 test('NFC-e emission endpoints are implemented with local CSC', () => {

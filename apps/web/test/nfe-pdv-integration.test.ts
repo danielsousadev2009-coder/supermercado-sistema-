@@ -15,7 +15,7 @@ test('PDV passes concluded sale and identified recipient to fiscal homologation'
 })
 
 test('fiscal emission blocks duplicate sale documents before reservation', () => {
-  assert.match(app, /Esta venda já possui NF-e preparada, pendente ou autorizada/)
+  assert.match(app, /Esta venda já possui documento fiscal pendente ou autorizado/)
   assert.match(app, /\.eq\('sale_id', sale\.id\)/)
   assert.match(app, /\.in\('status', \['pending', 'transmitting', 'authorized', 'contingency'\]\)/)
   assert.match(app, /reserve_nfe_homologation_document/)

@@ -10,12 +10,15 @@ const {
 } = require('@adatechnology/fiscal-provider')
 const {
   DefaultXmlBuilder,
+  DefaultXmlSigner,
   GerarCupomUseCase,
+  ManifestacaoUseCase,
   NFeCore,
   NodeHttpSefazTransport,
   verificarAssinatura,
   getSefazUrl,
 } = require('@brasil-fiscal/nfe')
+const dfeEntry = require('./dfe-entry.cjs')
 
 const NFE_DISTRIBUTION_ENDPOINTS = {
   homologacao: 'https://hom1.nfe.fazenda.gov.br/NFeDistribuicaoDFe/NFeDistribuicaoDFe.asmx',
@@ -97,6 +100,45 @@ function validNfeAccessKeyCheckDigit(accessKey) {
 
 function createVerifiedSefazTransport() {
   return new NodeHttpSefazTransport({ rejectUnauthorized: true })
+}
+
+// C11: o mesmo transport.send executa status do servico, consulta de
+// protocolo e autorizacao. Somente o envelope de autorizacao contem <NFe>;
+// qualquer outra operacao passa intacta (url, soapAction, xml, pfx, senha).
+// No envelope de autorizacao, o XML assinado e verificado e entregue ao
+// callback onSignedXml (persistencia previa) ANTES do envio real: se a
+// verificacao ou a persistencia falhar, nada e transmitido.
+function installAuthorizationTransportInterceptor(transport, {
+  verifySignedXml,
+  onSignedXml = null,
+  requireQrCode = false,
+  modelLabel = 'NF-e',
+} = {}) {
+  const send = transport.send.bind(transport)
+  const state = { signedXml: '', authorizationAttempted: false }
+  transport.send = async request => {
+    const xml = typeof request?.xml === 'string' ? request.xml : ''
+    const match = xml.match(/<NFe\b[\s\S]*?<\/NFe>/)
+    if (!match) return send(request)
+    state.signedXml = match[0]
+    const verification = await verifySignedXml(state.signedXml)
+    if (!verification.valid) {
+      throw new Error(`XML ${modelLabel} bloqueado antes da transmissão: ${verification.error}`)
+    }
+    if (requireQrCode && !extractQrCodeFromSignedXml(state.signedXml)) {
+      throw new Error(`XML ${modelLabel} bloqueado antes da transmissão: QR Code (infNFeSupl) ausente.`)
+    }
+    if (onSignedXml) {
+      await onSignedXml({
+        signedXml: state.signedXml,
+        accessKey: state.signedXml.match(/Id="NFe(\d{44})"/)?.[1] || null,
+        qrCode: extractQrCodeFromSignedXml(state.signedXml),
+      })
+    }
+    state.authorizationAttempted = true
+    return send(request)
+  }
+  return state
 }
 
 function createForgeNfeCertificateProvider(certificadoBase64, certificadoSenha) {
@@ -414,6 +456,7 @@ function createFiscalAuthorizationAttestation({
   danfe,
   qrCode = null,
   privateKeyPem,
+  certificateChain = null,
 }) {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(documentId || ''))) {
     throw new Error('Documento reservado inválido para atestar autorização fiscal.')
@@ -423,8 +466,29 @@ function createFiscalAuthorizationAttestation({
     throw new Error('Tipo de documento ou ambiente inválido para atestar autorização fiscal.')
   }
   // Versão 1 mantém o formato histórico da NF-e em homologação; a versão 2
-  // carrega tipo de documento, ambiente e QR Code (NFC-e).
-  const payload = documentType === 'nfe' && normalizedEnvironment === 'homologacao'
+  // carrega tipo de documento, ambiente e QR Code (NFC-e); a versão 3
+  // (Fase 1/C9) inclui a cadeia ICP-Brasil do PFX para o servidor validar
+  // até a AC Raiz Brasileira. Produção só é aceita com v3.
+  const chain = Array.isArray(certificateChain)
+    ? certificateChain.filter(value => typeof value === 'string' && value.length > 0)
+    : []
+  const payload = chain.length > 0
+    ? {
+      version: 3,
+      documentId,
+      documentType,
+      environment: normalizedEnvironment,
+      accessKey,
+      protocol,
+      sefazStatus,
+      authorizedAt: authorizedAt || null,
+      signedXml,
+      authorizedXml,
+      danfeSha256: createHash('sha256').update(danfe).digest('hex'),
+      qrCode: qrCode || null,
+      certificateChain: chain,
+    }
+    : documentType === 'nfe' && normalizedEnvironment === 'homologacao'
     ? {
       version: 1,
       documentId,
@@ -473,6 +537,45 @@ function privateKeyFromPfx(certificateBase64, password) {
   const keyBag = keyBags[forge.pki.oids.pkcs8ShroudedKeyBag]?.[0]
   if (!keyBag?.key) throw new Error('Não foi possível extrair a chave privada local para a atestação NF-e.')
   return forge.pki.privateKeyToPem(keyBag.key)
+}
+
+// Cadeia (intermediarios + raiz) do PFX em DER base64, sem o certificado
+// folha (que ja vai no XML assinado). Ordenada do emissor da folha ate a
+// raiz quando os nomes permitem; o servidor reconstrói a cadeia de qualquer
+// forma e nao confia na ordem.
+function certificateChainFromPfx(certificateBase64, password) {
+  try {
+    const pfxAsn1 = forge.asn1.fromDer(forge.util.decode64(certificateBase64))
+    const p12 = forge.pkcs12.pkcs12FromAsn1(pfxAsn1, password)
+    const keyBags = p12.getBags({ bagType: forge.pki.oids.pkcs8ShroudedKeyBag })
+    const keyBag = keyBags[forge.pki.oids.pkcs8ShroudedKeyBag]?.[0]
+    const certBags = p12.getBags({ bagType: forge.pki.oids.certBag })
+    const certs = (certBags[forge.pki.oids.certBag] || [])
+      .map(bag => bag.cert)
+      .filter(Boolean)
+    const leaf = certs.find(cert =>
+      cert.publicKey && keyBag?.key &&
+      cert.publicKey.n?.compareTo(keyBag.key.n) === 0 &&
+      cert.publicKey.e?.compareTo(keyBag.key.e) === 0)
+    const nameKey = name => name.attributes
+      .map(attribute => `${attribute.type || attribute.shortName || ''}=${attribute.value}`)
+      .sort().join('|')
+    const pool = certs.filter(cert => cert !== leaf)
+    const ordered = []
+    let current = leaf
+    while (current && pool.length > 0) {
+      const index = pool.findIndex(cert => nameKey(cert.subject) === nameKey(current.issuer))
+      if (index < 0) break
+      const [issuer] = pool.splice(index, 1)
+      ordered.push(issuer)
+      if (nameKey(issuer.subject) === nameKey(issuer.issuer)) break
+      current = issuer
+    }
+    return [...ordered, ...pool].map(cert =>
+      forge.util.encode64(forge.asn1.toDer(forge.pki.certificateToAsn1(cert)).getBytes()))
+  } catch {
+    return []
+  }
 }
 
 function postMutualTlsSoap(endpoint, certificate, soapBody) {
@@ -555,29 +658,87 @@ function validateNfeConnectionRequest(body) {
   }
 }
 
+// Fase 2: busca DF-e nos dois ambientes (produção com confirmação
+// explícita), por NSU ou por chave. Validação mora em dfe-entry.cjs.
 function validateNfeDistributionRequest(body) {
-  const input = body && typeof body === 'object' && !Array.isArray(body) ? body : {}
-  const cnpj = String(input.cnpj || '').replace(/\D/g, '')
-  const uf = String(input.uf || '').toUpperCase()
-  const ultNSU = String(input.ultNSU ?? '000000000000000')
-  if (input.environment !== 'homologacao') {
-    return { valid: false, error: 'A sincronização DF-e está restrita à homologação nesta versão.' }
-  }
-  if (uf !== 'MA') {
-    return { valid: false, error: 'A sincronização DF-e está configurada somente para emitentes do Maranhão (MA).' }
-  }
-  if (!isCnpjValid(cnpj)) {
+  const validation = dfeEntry.validateDfeSyncRequest(body)
+  if (validation.valid && !isCnpjValid(validation.cnpj)) {
     return { valid: false, error: 'Informe um CNPJ válido.' }
   }
-  if (!/^\d{1,15}$/.test(ultNSU)) {
-    return { valid: false, error: 'O último NSU deve conter até 15 dígitos.' }
+  return validation
+}
+
+// Manifestação do destinatário com o A1 local. Ciência libera o XML
+// completo; os demais tipos só por ação explícita da tela (bridge valida).
+async function manifestIncomingNfe(input, deps = {}) {
+  const useCase = deps.manifestacaoUseCase || new ManifestacaoUseCase({
+    certificate: createForgeNfeCertificateProvider(
+      input.certificadoBase64, input.certificadoSenha),
+    transport: deps.transport || createVerifiedSefazTransport(),
+    xmlSigner: deps.xmlSigner || new DefaultXmlSigner(),
+    environment: input.environment === 'producao' ? 'production' : 'homologation',
+  })
+  const methods = {
+    ciencia: 'ciencia',
+    confirmacao: 'confirmar',
+    desconhecimento: 'desconhecer',
+    naoRealizada: 'naoRealizada',
+  }
+  const method = methods[input.type]
+  if (!method) throw new Error('Tipo de manifestação inválido.')
+  const result = await useCase[method]({
+    chaveAcesso: input.accessKey,
+    cnpj: input.cnpj,
+    justificativa: input.justification || undefined,
+  })
+  return {
+    cStat: result.cStat,
+    xMotivo: result.xMotivo,
+    tpEvento: result.tpEvento || dfeEntry.MANIFESTATION_TYPES[input.type].tpEvento,
+    dhRegEvento: result.dhRegEvento || null,
+    xmlProtocolado: result.xmlProtocolado || null,
+  }
+}
+
+// DANFE em PDF a partir do XML guardado (nota de entrada DF-e ou emitida).
+// Geração local, sem certificado e sem SEFAZ: a biblioteca fiscal desenha o
+// layout padrão (emitente, destinatário, itens, impostos, totais, chave com
+// código de barras) fiel ao XML. Resumo (resNFe) não tem itens nem DANFE:
+// precisa dar ciência e baixar o XML completo primeiro.
+async function generateDanfePdf(input, deps = {}) {
+  const xml = typeof input?.xml === 'string' ? input.xml.trim() : ''
+  if (!xml) {
+    return { success: false, status: 'missing_xml', error: 'Esta nota ainda não tem o XML completo. Dê ciência da operação e baixe o XML para ver o DANFE.' }
+  }
+  if (/<resNFe[\s>]/.test(xml) || !/<infNFe[\s>]/.test(xml)) {
+    return { success: false, status: 'summary_only', error: 'Só o resumo da nota foi baixado. Dê ciência da operação e baixe o XML completo para ver o DANFE.' }
+  }
+  const accessKey = xml.match(/<infNFe[^>]*\bId="NFe(\d{44})"/)?.[1] || null
+  if (!accessKey) {
+    return { success: false, status: 'invalid_xml', error: 'O XML guardado não tem chave de acesso válida; não é possível gerar o DANFE.' }
+  }
+  const expectedKey = String(input.accessKey || '').replace(/\D/g, '')
+  if (expectedKey && expectedKey !== accessKey) {
+    return { success: false, status: 'key_mismatch', error: 'O XML guardado não corresponde à chave desta nota; DANFE não gerado.' }
+  }
+  const model = xml.match(/<ide>[\s\S]*?<mod>(\d{2})<\/mod>/)?.[1] || accessKey.slice(20, 22)
+  if (!['55', '65'].includes(model)) {
+    return { success: false, status: 'unsupported_model', error: `Modelo ${model} não tem DANFE suportado.` }
+  }
+  const danfeFn = deps.danfeFn || (async authorizedXml => {
+    const provider = NFeCore.create({})
+    return provider.danfe(authorizedXml)
+  })
+  const pdf = await danfeFn(xml)
+  const buffer = Buffer.isBuffer(pdf) ? pdf : Buffer.from(pdf)
+  if (!buffer.subarray(0, 4).equals(Buffer.from('%PDF'))) {
+    return { success: false, status: 'invalid_pdf', error: 'A geração do DANFE não retornou um PDF válido.' }
   }
   return {
-    valid: true,
-    cnpj,
-    uf,
-    environment: 'homologacao',
-    ultNSU: ultNSU.padStart(15, '0'),
+    success: true,
+    accessKey,
+    model,
+    danfeBase64: buffer.toString('base64'),
   }
 }
 
@@ -1084,6 +1245,7 @@ async function emitNfeHomologation({
   certificadoBase64,
   certificadoSenha,
   cnpj,
+  deps = {},
 }) {
   if (!nfe || !certificadoBase64 || !certificadoSenha) {
     throw new Error('NF-e de homologacao exige XML de venda e certificado A1 configurado localmente.')
@@ -1101,29 +1263,24 @@ async function emitNfeHomologation({
   }
 
   const xml = new DefaultXmlBuilder().build(nfe)
-  const transport = createVerifiedSefazTransport()
-  let signedXml = ''
-  const send = transport.send.bind(transport)
-  transport.send = async request => {
-    const match = request.xml.match(/<NFe\b[\s\S]*?<\/NFe>/)
-    if (match) {
-      signedXml = match[0]
-      const signedVerification = await nfeSignatureDiagnostic.verifyNfeSignatureDiagnostic({
-        signedXml,
-        expectedCnpj: certificateCnpj,
-        expectedEnvironment: 'homologacao',
-        expectedSeries: nfe.identificacao.serie,
-        expectedNumber: nfe.identificacao.numero,
-      })
-      if (!signedVerification.valid) {
-        throw new Error(`XML NF-e bloqueado antes da transmissao: ${signedVerification.error}`)
-      }
-    } else {
-      throw new Error('Nao foi possivel identificar o XML NF-e assinado antes da transmissao.')
-    }
-    return send(request)
-  }
-  const provider = NFeCore.create({
+  const transport = deps.transportFactory
+    ? deps.transportFactory()
+    : createVerifiedSefazTransport()
+  const verify = deps.verifySignedXmlFn ||
+    (input => nfeSignatureDiagnostic.verifyNfeSignatureDiagnostic(input))
+  const transportState = installAuthorizationTransportInterceptor(transport, {
+    modelLabel: 'NF-e',
+    verifySignedXml: signedXml => verify({
+      signedXml,
+      expectedCnpj: certificateCnpj,
+      expectedEnvironment: 'homologacao',
+      expectedSeries: nfe.identificacao.serie,
+      expectedNumber: nfe.identificacao.numero,
+    }),
+    onSignedXml: deps.onSignedXml || null,
+  })
+  const signedXmlOf = () => transportState.signedXml
+  const provider = deps.providerFactory ? deps.providerFactory({ transport }) : NFeCore.create({
     pfx: Buffer.from(certificadoBase64, 'base64'),
     senha: certificadoSenha,
     certificate: createForgeNfeCertificateProvider(certificadoBase64, certificadoSenha),
@@ -1133,13 +1290,25 @@ async function emitNfeHomologation({
     xmlBuilder: { build: () => xml },
     transport,
   })
-  const serviceStatus = await provider.statusServico({ modelo: '55' })
+  let serviceStatus
+  try {
+    serviceStatus = await provider.statusServico({ modelo: '55' })
+  } catch (error) {
+    return {
+      success: false,
+      status: 'sefaz_unavailable',
+      sefazStatus: null,
+      message: error instanceof Error ? error.message : 'Serviço SEFAZ indisponível.',
+      numberMayHaveBeenConsumed: false,
+    }
+  }
   if (String(serviceStatus.cStat) !== '107' || !serviceStatus.emOperacao) {
     return {
       success: false,
       status: 'sefaz_unavailable',
       sefazStatus: serviceStatus.cStat,
       message: serviceStatus.xMotivo,
+      numberMayHaveBeenConsumed: false,
     }
   }
 
@@ -1147,7 +1316,7 @@ async function emitNfeHomologation({
   try {
     result = await provider.transmitir(nfe)
   } catch (error) {
-    const accessKey = signedXml.match(/Id="NFe(\d{44})"/)?.[1] || null
+    const accessKey = signedXmlOf().match(/Id="NFe(\d{44})"/)?.[1] || null
     const rejected = error?.name === 'SefazRejectError' && /^\d{3}$/.test(String(error?.cStat || ''))
     return {
       success: false,
@@ -1155,8 +1324,8 @@ async function emitNfeHomologation({
       sefazStatus: typeof error?.cStat === 'string' ? error.cStat : null,
       message: error instanceof Error ? error.message : 'A resposta da SEFAZ não pôde ser confirmada.',
       accessKey,
-      signedXml: signedXml || null,
-      numberMayHaveBeenConsumed: !rejected,
+      signedXml: signedXmlOf() || null,
+      numberMayHaveBeenConsumed: rejected ? true : transportState.authorizationAttempted,
     }
   }
   if (!result.autorizada && result.recibo) {
@@ -1207,7 +1376,7 @@ async function emitNfeHomologation({
         xmlProtocolado: receiptResolution.xmlProtocolado,
       }
     } catch (error) {
-      return buildNfePostTransmissionFailure(error, result, signedXml)
+      return buildNfePostTransmissionFailure(error, result, signedXmlOf())
     }
   }
   try {
@@ -1245,6 +1414,7 @@ async function emitNfeHomologation({
       authorizedXml: result.xmlProtocolado,
       danfe,
       privateKeyPem: privateKeyFromPfx(certificadoBase64, certificadoSenha),
+      certificateChain: certificateChainFromPfx(certificadoBase64, certificadoSenha),
     })
     return {
       success: true,
@@ -1261,7 +1431,7 @@ async function emitNfeHomologation({
       authorizationAttestation,
     }
   } catch (error) {
-    return buildNfePostTransmissionFailure(error, result, signedXml)
+    return buildNfePostTransmissionFailure(error, result, signedXmlOf())
   }
 }
 
@@ -1333,6 +1503,7 @@ async function consultNfeHomologation({
     authorizedXml: result.xmlProtocolado,
     danfe,
     privateKeyPem: privateKeyFromPfx(certificadoBase64, certificadoSenha),
+    certificateChain: certificateChainFromPfx(certificadoBase64, certificadoSenha),
   })
   return {
     success: true,
@@ -1481,6 +1652,21 @@ function buildNfcePayload(input) {
     discountAllocated = roundMoney(discountAllocated + lineDiscount)
     const built = buildNfeProductFromSaleItem(item, index, lineDiscount, crt, false)
     missing.push(...built.missing)
+    // C10: producao exige perfil tributario confirmado pelo contador e
+    // aplicabilidade do CEST definida, item a item.
+    if (environment === 'producao') {
+      const rawProfile = item.product?.product_nfe_sales_profiles
+      const profile = objectValue(rawProfile) ||
+        (Array.isArray(rawProfile) ? objectValue(rawProfile[0]) : null)
+      if (!profile?.tax_confirmed_by || !profile?.tax_confirmed_at) {
+        missing.push(`${item.name}: perfil tributário confirmado pelo contador (obrigatório em produção)`)
+      }
+      if (profile?.cest_applicable === null || profile?.cest_applicable === undefined) {
+        missing.push(`${item.name}: confirmação da aplicabilidade do CEST (obrigatório em produção)`)
+      } else if (profile.cest_applicable && !/^\d{7}$/.test(String(profile.cest || ''))) {
+        missing.push(`${item.name}: CEST de 7 dígitos (obrigatório em produção)`)
+      }
+    }
     if (built.product) {
       if (!String(built.product.cfop).startsWith('5')) {
         missing.push(`${item.name}: CFOP de operação interna (5xxx) para NFC-e`)
@@ -1802,44 +1988,35 @@ async function emitNfce({
   )
 
   const xml = new DefaultXmlBuilder().build(nfce)
-  let signedXml = ''
-  let provider
-  if (deps.providerFactory) {
-    provider = deps.providerFactory({
+  const transport = deps.transportFactory
+    ? deps.transportFactory()
+    : createVerifiedSefazTransport()
+  const verify = deps.verifySignedXmlFn ||
+    (input => nfeSignatureDiagnostic.verifyNfeSignatureDiagnostic(input))
+  const transportState = installAuthorizationTransportInterceptor(transport, {
+    modelLabel: 'NFC-e',
+    requireQrCode: true,
+    verifySignedXml: signedXml => verify({
+      signedXml,
+      expectedCnpj: certificateCnpj,
+      expectedEnvironment: normalizedEnvironment,
+      expectedModel: '65',
+      expectedUfCode: UF_IBGE_CODES[normalizedUf],
+      expectedSeries: nfce.identificacao.serie,
+      expectedNumber: nfce.identificacao.numero,
+    }),
+    onSignedXml: deps.onSignedXml || null,
+  })
+  const signedXmlOf = () => transportState.signedXml
+  const provider = deps.providerFactory
+    ? deps.providerFactory({
       environment: normalizedEnvironment,
       uf: normalizedUf,
       cscId,
       csc,
+      transport,
     })
-  } else {
-    const transport = createVerifiedSefazTransport()
-    const send = transport.send.bind(transport)
-    transport.send = async request => {
-      const match = request.xml.match(/<NFe\b[\s\S]*?<\/NFe>/)
-      if (!match) {
-        throw new Error('Não foi possível identificar o XML NFC-e assinado antes da transmissão.')
-      }
-      signedXml = match[0]
-      const verify = deps.verifySignedXmlFn ||
-        (input => nfeSignatureDiagnostic.verifyNfeSignatureDiagnostic(input))
-      const signedVerification = await verify({
-        signedXml,
-        expectedCnpj: certificateCnpj,
-        expectedEnvironment: normalizedEnvironment,
-        expectedModel: '65',
-        expectedUfCode: UF_IBGE_CODES[normalizedUf],
-        expectedSeries: nfce.identificacao.serie,
-        expectedNumber: nfce.identificacao.numero,
-      })
-      if (!signedVerification.valid) {
-        throw new Error(`XML NFC-e bloqueado antes da transmissão: ${signedVerification.error}`)
-      }
-      if (!extractQrCodeFromSignedXml(signedXml)) {
-        throw new Error('XML NFC-e bloqueado antes da transmissão: QR Code (infNFeSupl) ausente.')
-      }
-      return send(request)
-    }
-    provider = NFeCore.create({
+    : NFeCore.create({
       pfx: Buffer.from(certificadoBase64, 'base64'),
       senha: certificadoSenha,
       certificate: createForgeNfeCertificateProvider(certificadoBase64, certificadoSenha),
@@ -1852,9 +2029,21 @@ async function emitNfce({
       xmlBuilder: { build: () => xml },
       transport,
     })
-  }
 
-  const serviceStatus = await provider.statusServico({ modelo: '65' })
+  let serviceStatus
+  try {
+    serviceStatus = await provider.statusServico({ modelo: '65' })
+  } catch (error) {
+    return {
+      success: false,
+      status: 'sefaz_unavailable',
+      model: '65',
+      environment: normalizedEnvironment,
+      sefazStatus: null,
+      message: error instanceof Error ? error.message : 'Serviço NFC-e da SEFAZ indisponível.',
+      numberMayHaveBeenConsumed: false,
+    }
+  }
   if (!isNfeStatusServiceAvailable(serviceStatus)) {
     return {
       success: false,
@@ -1871,7 +2060,7 @@ async function emitNfce({
   try {
     result = await provider.transmitir(nfce)
   } catch (error) {
-    const accessKey = signedXml.match(/Id="NFe(\d{44})"/)?.[1] || null
+    const accessKey = signedXmlOf().match(/Id="NFe(\d{44})"/)?.[1] || null
     const cStat = /^\d{3}$/.test(String(error?.cStat || '')) ? String(error.cStat) : null
     // cStat 150 (autorizada fora de prazo) e denegações chegam como exceção na
     // biblioteca: nunca retransmitir; consultar a situação pela chave.
@@ -1884,8 +2073,8 @@ async function emitNfce({
         sefazStatus: cStat,
         error: 'A SEFAZ indicou autorização fora de prazo (cStat 150). Consulte a situação pela chave antes de qualquer nova tentativa; não retransmita.',
         accessKey,
-        signedXml: signedXml || null,
-        qrCode: extractQrCodeFromSignedXml(signedXml),
+        signedXml: signedXmlOf() || null,
+        qrCode: extractQrCodeFromSignedXml(signedXmlOf()),
         numberMayHaveBeenConsumed: true,
       }
     }
@@ -1898,23 +2087,25 @@ async function emitNfce({
         sefazStatus: cStat,
         error: error instanceof Error ? error.message : 'NFC-e denegada pela SEFAZ.',
         accessKey,
-        signedXml: signedXml || null,
-        qrCode: extractQrCodeFromSignedXml(signedXml),
+        signedXml: signedXmlOf() || null,
+        qrCode: extractQrCodeFromSignedXml(signedXmlOf()),
         numberMayHaveBeenConsumed: true,
       }
     }
     const rejected = error?.name === 'SefazRejectError' && Boolean(cStat)
     return {
       success: false,
-      status: rejected ? 'rejected' : 'transmission_error',
+      status: rejected
+        ? 'rejected'
+        : transportState.authorizationAttempted ? 'transmission_error' : 'not_transmitted',
       model: '65',
       environment: normalizedEnvironment,
       sefazStatus: cStat,
       error: error instanceof Error ? error.message : 'A resposta da SEFAZ não pôde ser confirmada.',
       accessKey,
-      signedXml: signedXml || null,
-      qrCode: extractQrCodeFromSignedXml(signedXml),
-      numberMayHaveBeenConsumed: !rejected,
+      signedXml: signedXmlOf() || null,
+      qrCode: extractQrCodeFromSignedXml(signedXmlOf()),
+      numberMayHaveBeenConsumed: rejected ? false : transportState.authorizationAttempted,
     }
   }
 
@@ -1928,8 +2119,8 @@ async function emitNfce({
       sefazStatus: result.codigoStatus,
       error: `A SEFAZ recebeu o lote (recibo ${result.recibo}) sem confirmar a autorização. Consulte a situação antes de tentar novamente; a numeração pode ter sido consumida.`,
       accessKey: result.chaveAcesso || null,
-      signedXml: result.xmlAssinado || signedXml || null,
-      qrCode: extractQrCodeFromSignedXml(result.xmlAssinado || signedXml),
+      signedXml: result.xmlAssinado || signedXmlOf() || null,
+      qrCode: extractQrCodeFromSignedXml(result.xmlAssinado || signedXmlOf()),
       receipt: result.recibo,
       numberMayHaveBeenConsumed: true,
     }
@@ -1992,6 +2183,8 @@ async function emitNfce({
       qrCode,
       privateKeyPem: deps.privateKeyPem ||
         privateKeyFromPfx(certificadoBase64, certificadoSenha),
+      certificateChain: deps.certificateChain ||
+        certificateChainFromPfx(certificadoBase64, certificadoSenha),
     })
     return {
       success: true,
@@ -2011,7 +2204,7 @@ async function emitNfce({
       authorizationAttestation,
     }
   } catch (error) {
-    const failure = buildNfePostTransmissionFailure(error, result, signedXml)
+    const failure = buildNfePostTransmissionFailure(error, result, signedXmlOf())
     return { ...failure, model: '65', environment: normalizedEnvironment }
   }
 }
@@ -2107,6 +2300,8 @@ async function consultNfce({
     qrCode,
     privateKeyPem: deps.privateKeyPem ||
       privateKeyFromPfx(certificadoBase64, certificadoSenha),
+    certificateChain: deps.certificateChain ||
+      certificateChainFromPfx(certificadoBase64, certificadoSenha),
   })
   return {
     success: true,
@@ -2157,8 +2352,12 @@ module.exports = {
   buildNfeConnectionDiagnostic,
   NFE_MA_HOMOLOGATION_STATUS_ENDPOINT,
   createNfeDistributionProvider,
+  manifestIncomingNfe,
+  generateDanfePdf,
+  dfeEntry,
   validateCertificate,
   createVerifiedSefazTransport,
+  installAuthorizationTransportInterceptor,
   createForgeNfeCertificateProvider,
   validateSefazAuthorizationResult,
   buildNfePostTransmissionFailure,

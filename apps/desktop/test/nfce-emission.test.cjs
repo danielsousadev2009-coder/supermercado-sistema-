@@ -36,6 +36,9 @@ function nfceInput(overrides = {}) {
             ncm: '22021000',
             cfop: '5102',
             origin: '0',
+            cest_applicable: false,
+            tax_confirmed_by: 'contador-responsavel',
+            tax_confirmed_at: '2026-12-25T00:00:00.000Z',
             icms: { csosn: '102' },
             pis: { cst: '49', aliquota: 0 },
             cofins: { cst: '49', aliquota: 0 },
@@ -116,7 +119,10 @@ function emitArgs(provider, overrides = {}) {
     certificadoSenha: 'fake',
     cnpj: CNPJ,
     deps: {
-      providerFactory: () => provider,
+      providerFactory: ({ transport }) =>
+        (typeof provider === 'function' ? provider(transport) : provider),
+      transportFactory: () => ({ send: async () => ({ xml: '<ret/>' }) }),
+      verifySignedXmlFn: async () => ({ valid: true }),
       validateCertificateFn: certificateOk,
       validateAuthorizationFn: () => ({ valid: true }),
       danfeFn: async () => Buffer.from('%PDF-fake'),
@@ -165,6 +171,35 @@ test('production requires explicit confirmation and maps tpAmb 1', () => {
   assert.equal(productionGateError('producao', false) !== null, true)
   assert.equal(productionGateError('producao', true), null)
   assert.equal(productionGateError('homologacao', false), null)
+})
+
+test('C10: producao exige perfil tributario confirmado e CEST definido', () => {
+  const unconfirmed = nfceInput({
+    configuration: { environment: 'producao', productionConfirmed: true },
+  })
+  unconfirmed.sale.items[0].product.product_nfe_sales_profiles.tax_confirmed_by = null
+  unconfirmed.sale.items[0].product.product_nfe_sales_profiles.tax_confirmed_at = null
+  const blocked = buildNfcePayload(unconfirmed)
+  assert.equal(blocked.valid, false)
+  assert.match(blocked.missing.join(','), /perfil tributário confirmado/)
+
+  const cestUndefined = nfceInput({
+    configuration: { environment: 'producao', productionConfirmed: true },
+  })
+  cestUndefined.sale.items[0].product.product_nfe_sales_profiles.cest_applicable = null
+  assert.match(buildNfcePayload(cestUndefined).missing.join(','), /aplicabilidade do CEST/)
+
+  const cestMissing = nfceInput({
+    configuration: { environment: 'producao', productionConfirmed: true },
+  })
+  cestMissing.sale.items[0].product.product_nfe_sales_profiles.cest_applicable = true
+  assert.match(buildNfcePayload(cestMissing).missing.join(','), /CEST de 7 dígitos/)
+
+  // Homologacao continua possivel sem confirmacao (ambiente de teste).
+  const homologation = nfceInput()
+  homologation.sale.items[0].product.product_nfe_sales_profiles.tax_confirmed_by = null
+  homologation.sale.items[0].product.product_nfe_sales_profiles.tax_confirmed_at = null
+  assert.equal(buildNfcePayload(homologation).valid, true)
 })
 
 test('rejects invalid consumer CPF, interstate CFOP and mismatched municipality UF', () => {
@@ -324,13 +359,18 @@ test('rejection, denial, cStat 150 and timeout never retransmit automatically', 
   ]
   for (const scenario of scenarios) {
     let transmissions = 0
-    const provider = {
+    const provider = transport => ({
       statusServico: statusOk,
       transmitir: async () => {
         transmissions += 1
+        // Como a biblioteca real: o envelope de autorizacao sai pelo
+        // transport.send antes de qualquer timeout/rejeicao da SEFAZ.
+        await transport.send({
+          xml: `<enviNFe>${signedXml(accessKey65())}</enviNFe>`,
+        })
         throw scenario.error
       },
-    }
+    })
     const result = await emitNfce(emitArgs(provider))
     assert.equal(result.status, scenario.status)
     assert.equal(result.numberMayHaveBeenConsumed, scenario.consumed)

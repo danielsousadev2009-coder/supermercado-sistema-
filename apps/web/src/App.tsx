@@ -8,7 +8,7 @@ import {
   CircleAlert, CircleX, Clock3, RefreshCw, ShieldCheck, ClipboardCheck,
 } from 'lucide-react'
 import type { Session, User } from '@supabase/supabase-js'
-import { supabase } from './lib/supabase'
+import { supabase, supabaseConnection } from './lib/supabase'
 import { formatReceiptMoney, parseReceiptMoney, wrapReceiptLine } from './receipt-format'
 import {
   calculateChange,
@@ -16,6 +16,15 @@ import {
   calculatePdvTotals,
   roundMoney,
 } from './pdv-calculations'
+import {
+  buildProductsCsv, buildProductsCsvTemplate, parseProductsCsv,
+  planProductCsvImport, productCsvRowToImportPayload,
+} from './product-csv'
+import type { ProductCsvRow } from './product-csv'
+import {
+  PRODUCT_IMAGE_BUCKET, productImagePath, productImagePathFromUrl,
+  productInitials, productPlaceholderColors, validateProductImageFile,
+} from './product-image'
 import './App.css'
 
 type Page =
@@ -55,6 +64,24 @@ async function getCurrentStoreMembership() {
   return membership
 }
 
+// Fase 1: sessao enviada ao bridge para ele validar a reserva no banco e
+// persistir o XML assinado antes de transmitir (A15). O token vive so na
+// requisicao local autenticada; nunca e logado nem gravado.
+async function getBridgeSupabaseSession() {
+  if (!supabase || !supabaseConnection) {
+    throw new Error('Supabase não está configurado para validar a reserva fiscal.')
+  }
+  const { data, error } = await supabase.auth.getSession()
+  if (error || !data.session?.access_token) {
+    throw new Error('Sessão do proprietário expirada; entre novamente antes de emitir.')
+  }
+  return {
+    url: supabaseConnection.url,
+    anonKey: supabaseConnection.anonKey,
+    accessToken: data.session.access_token,
+  }
+}
+
 type DiagnosticStatus = 'passed' | 'failed' | 'warning' | 'not_run' | 'blocked'
 type DiagnosticGroup = 'technical' | 'homologation' | 'accreditation' | 'tax' | 'production'
 type DiagnosticCheck = {
@@ -92,12 +119,13 @@ declare global {
   }
 }
 
-function bridgeFetch(path: string, init: RequestInit = {}) {
+function bridgeFetch(path: string, init: RequestInit = {}, timeoutMs?: number) {
   const desktopBridge = window.supermarketBridge
   if (desktopBridge) {
     return desktopBridge.fetch(path, {
       method: init.method || 'GET',
       body: typeof init.body === 'string' ? init.body : undefined,
+      ...(timeoutMs ? { timeoutMs } : {}),
     }).then(({ status, body }) => new Response(body, {
       status,
       headers: { 'Content-Type': 'application/json' },
@@ -170,6 +198,9 @@ const navItems: { label: Page; display?: string; icon: typeof Home; dividerBefor
   { label: 'Controle de Caixa', display: 'Caixa', icon: Wallet },
   { label: 'Produtos', icon: Package },
   { label: 'Estoque', icon: Warehouse },
+  { label: 'Compras', icon: ShoppingCart },
+  { label: 'Fornecedores', icon: Building2 },
+  { label: 'Financeiro', icon: Wallet },
   { label: 'Relatórios', icon: BarChart3 },
   { label: 'Equipamentos', icon: Printer },
   { label: 'Integração Fiscal', icon: CreditCard },
@@ -395,8 +426,9 @@ type NfeAuthorizedResult = {
   authorizedAt: string | null
   authorizationAttestation: {
     payload: {
-      version: 1
+      version: 1 | 3
       documentId: string
+      documentType?: 'nfe'
       environment: 'homologacao'
       accessKey: string
       protocol: string
@@ -405,6 +437,7 @@ type NfeAuthorizedResult = {
       signedXml: string
       authorizedXml: string
       danfeSha256: string
+      certificateChain?: string[]
     }
     signature: string
   }
@@ -424,7 +457,7 @@ type NfceAuthorizedResult = {
   qrCode: string
   authorizationAttestation: {
     payload: {
-      version: 2
+      version: 2 | 3
       documentId: string
       documentType: 'nfce'
       environment: 'homologacao' | 'producao'
@@ -436,6 +469,7 @@ type NfceAuthorizedResult = {
       authorizedXml: string
       danfeSha256: string
       qrCode: string | null
+      certificateChain?: string[]
     }
     signature: string
   }
@@ -606,13 +640,29 @@ function getNfeSalesProfileMissingFields(
   return missing
 }
 
-function ProductThumbnail({ imageUrl, isWeighed = false }: { imageUrl: string | null; isWeighed?: boolean }) {
-  const [imageFailed, setImageFailed] = useState(false)
+function ProductThumbnail({ imageUrl, name = '', category = '', large = false }: {
+  imageUrl: string | null
+  name?: string
+  category?: string
+  large?: boolean
+}) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null)
+  if (imageUrl && failedUrl !== imageUrl) {
+    return (
+      <span className={`product-thumbnail${large ? ' large' : ''}`} aria-hidden="true">
+        <img src={imageUrl} alt="" loading="lazy" decoding="async" onError={() => setFailedUrl(imageUrl)} />
+      </span>
+    )
+  }
+  const colors = productPlaceholderColors(category || name)
   return (
-    <span className="product-thumbnail" aria-hidden="true">
-      {imageUrl && !imageFailed
-        ? <img src={imageUrl} alt="" loading="lazy" onError={() => setImageFailed(true)} />
-        : isWeighed ? '⚖️' : <Package size={18} />}
+    <span
+      className={`product-thumbnail placeholder${large ? ' large' : ''}`}
+      style={{ background: colors.background, color: colors.color }}
+      aria-hidden="true"
+    >
+      <strong>{productInitials(name)}</strong>
+      {category && <small>{category}</small>}
     </span>
   )
 }
@@ -784,6 +834,22 @@ function ProductModal({ product, close, onSaved }: { product: Product | null; cl
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [savedProductId, setSavedProductId] = useState<string | null>(null)
+  const [imageFile, setImageFile] = useState<File | null>(null)
+  const [imagePreview, setImagePreview] = useState<string | null>(product?.image_url || null)
+  const [removeImage, setRemoveImage] = useState(false)
+
+  function chooseImage(file?: File) {
+    if (!file) return
+    const problem = validateProductImageFile(file)
+    if (problem) {
+      setError(problem)
+      return
+    }
+    setError('')
+    setImageFile(file)
+    setRemoveImage(false)
+    setImagePreview(URL.createObjectURL(file))
+  }
 
   async function save(event: FormEvent) {
     event.preventDefault()
@@ -835,6 +901,37 @@ function ProductModal({ product, close, onSaved }: { product: Product | null; cl
 
       const productId = result.data.id
       setSavedProductId(productId)
+      // Foto do produto: sobe para o bucket da loja e grava a URL pública.
+      // Falha aqui não desfaz o produto; avisa e mantém o cadastro aberto.
+      if (removeImage && product?.image_url) {
+        const oldPath = productImagePathFromUrl(product.image_url)
+        if (oldPath) await supabase.storage.from(PRODUCT_IMAGE_BUCKET).remove([oldPath])
+        const { error: clearError } = await supabase.from('products')
+          .update({ image_url: null }).eq('id', productId)
+        if (clearError) {
+          onSaved()
+          setError(`Produto salvo, mas a foto não foi removida: ${clearError.message}`)
+          return
+        }
+      } else if (imageFile) {
+        const path = productImagePath(storeId, productId, imageFile.type)
+        const { error: uploadError } = await supabase.storage
+          .from(PRODUCT_IMAGE_BUCKET)
+          .upload(path, imageFile, { upsert: true, contentType: imageFile.type })
+        if (uploadError) {
+          onSaved()
+          setError(`Produto salvo, mas a foto não subiu: ${uploadError.message}. Aplique a migration de imagens (202612260013) se o bucket ainda não existir.`)
+          return
+        }
+        const { data: publicUrl } = supabase.storage.from(PRODUCT_IMAGE_BUCKET).getPublicUrl(path)
+        const { error: imageError } = await supabase.from('products')
+          .update({ image_url: `${publicUrl.publicUrl}?v=${Date.now()}` }).eq('id', productId)
+        if (imageError) {
+          onSaved()
+          setError(`Produto salvo, mas a foto não foi vinculada: ${imageError.message}`)
+          return
+        }
+      }
       const stockValue = Number(form.stock)
       if (!product && stockValue !== 0) {
         const { error: adjustmentError } = await supabase.rpc('adjust_product_stock', {
@@ -890,6 +987,17 @@ function ProductModal({ product, close, onSaved }: { product: Product | null; cl
             <label>Status<select value={form.status} onChange={e => setForm({...form, status:e.target.value as 'active'|'inactive'})}><option value="active">Ativo</option><option value="inactive">Inativo</option></select></label>
             <label className="check-label wide"><input type="checkbox" checked={form.is_weighed} onChange={e => setForm({...form, is_weighed:e.target.checked})}/> Produto vendido por peso</label>
             <label className="wide">Descrição<textarea value={form.description} onChange={e => setForm({...form, description:e.target.value})}/></label>
+            <div className="wide product-image-field">
+              <span>Foto do produto (aparece no PDV)</span>
+              <div className="product-image-row">
+                <ProductThumbnail imageUrl={removeImage ? null : imagePreview} name={form.name} category={form.category} large/>
+                <div className="product-image-actions">
+                  <label className="secondary-button">{imagePreview && !removeImage ? 'Trocar foto' : 'Enviar foto'}<input type="file" accept="image/jpeg,image/png,image/webp,image/gif" hidden onChange={e => chooseImage(e.target.files?.[0])}/></label>
+                  {imagePreview && !removeImage && <button type="button" className="secondary-button danger" onClick={() => { setRemoveImage(true); setImageFile(null) }}>Remover foto</button>}
+                  <small>JPG, PNG, WebP ou GIF até 2 MB. Sem foto, o PDV mostra as iniciais do produto.</small>
+                </div>
+              </div>
+            </div>
           </div>
           {error && <div className="auth-message">{error}</div>}
           <button className="auth-submit" disabled={saving}>{saving ? 'Salvando...' : 'Salvar produto'}</button>
@@ -940,6 +1048,77 @@ function Products({ openImport }: { openImport: () => void }) {
     void load()
   }
 
+  // Planilha CSV que acumula todos os produtos (manual + nota de entrada),
+  // pronta para cadastrar. Preço de venda vai só para leitura: importar de
+  // volta nunca altera o valor de produto existente.
+  async function exportProductsCsv() {
+    if (!supabase) return
+    setError('')
+    try {
+      const originByProduct = new Map<string, string>()
+      const { data: createdItems } = await supabase.from('incoming_nfe_items')
+        .select('product_id,note_id')
+        .eq('match_via', 'created')
+        .not('product_id', 'is', null)
+      const noteIds = [...new Set((createdItems || []).map(item => item.note_id as string))]
+      if (noteIds.length) {
+        const { data: notes } = await supabase.from('incoming_nfe_notes')
+          .select('id,issuer_name').in('id', noteIds)
+        const issuerByNote = new Map((notes || []).map(note => [note.id as string, note.issuer_name as string]))
+        for (const item of createdItems || []) {
+          const issuer = issuerByNote.get(item.note_id as string)
+          if (item.product_id && issuer && !originByProduct.has(item.product_id as string)) {
+            originByProduct.set(item.product_id as string, `nota de entrada — ${issuer}`)
+          }
+        }
+      }
+      const rows: ProductCsvRow[] = products.map(product => {
+        const profile = Array.isArray(product.product_nfe_sales_profiles)
+          ? product.product_nfe_sales_profiles[0]
+          : product.product_nfe_sales_profiles
+        const group = (value: Record<string, unknown> | null | undefined) => value || {}
+        const icms = group(profile?.icms)
+        const pis = group(profile?.pis)
+        const cofins = group(profile?.cofins)
+        const rate = (value: unknown) => typeof value === 'number' ? value : null
+        return {
+          internalCode: product.id,
+          barcode: product.barcode || '',
+          name: product.name,
+          description: product.description || '',
+          brand: product.brands?.name || '',
+          category: product.categories?.name || '',
+          unit: product.unit,
+          weighed: product.is_weighed,
+          ncm: profile?.ncm || '',
+          cest: profile?.cest || '',
+          cfop: profile?.cfop || '',
+          icmsCode: String(icms.cst ?? icms.csosn ?? ''),
+          icmsRate: rate(icms.aliquota),
+          pisCst: String(pis.cst ?? ''),
+          pisRate: rate(pis.aliquota),
+          cofinsCst: String(cofins.cst ?? ''),
+          cofinsRate: rate(cofins.aliquota),
+          costPrice: Number(product.cost_price),
+          stock: Number(product.stock),
+          minimumStock: Number(product.minimum_stock),
+          salePrice: Number(product.sale_price),
+          taxConfirmed: profile ? Boolean(profile.tax_confirmed_by && profile.tax_confirmed_at) : null,
+          origin: originByProduct.get(product.id) || 'manual',
+          imageUrl: product.image_url || '',
+        }
+      })
+      const url = URL.createObjectURL(new Blob([buildProductsCsv(rows)], { type: 'text/csv;charset=utf-8' }))
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'produtos_zenira.csv'
+      link.click()
+      URL.revokeObjectURL(url)
+    } catch (exportError) {
+      setError(exportError instanceof Error ? exportError.message : 'Não foi possível exportar a planilha.')
+    }
+  }
+
   async function removeProduct(product: Product) {
     if (!supabase || !window.confirm(`Excluir "${product.name}"?`)) return
     const { error: requestError } = await supabase.from('products').delete().eq('id', product.id)
@@ -957,12 +1136,12 @@ function Products({ openImport }: { openImport: () => void }) {
         }}><option value="all">Todos</option><option value="active">Ativos</option><option value="inactive">Inativos</option><option value="low_stock">Estoque baixo</option></select></div>
         {error && <div className="auth-message table-error">{error}</div>}
         {loading ? <div className="table-empty">Carregando produtos...</div> : (
-          <table><thead><tr><th>Código</th><th>Produto</th><th>Categoria</th><th>Unidade</th><th>Preço Venda</th><th>Estoque</th><th>Status</th><th>Ações</th></tr></thead><tbody>{filtered.map(p => <tr key={p.id}><td>{p.barcode || '-'}</td><td><span className="product-name-cell"><ProductThumbnail imageUrl={p.image_url}/><span>{p.name}</span></span></td><td>{p.categories?.name || '-'}</td><td>{p.unit}</td><td>{p.sale_price.toLocaleString('pt-BR',{style:'currency',currency:'BRL'})}</td><td>{Number(p.stock).toLocaleString('pt-BR')}</td><td><span className={`status ${p.status === 'inactive' ? 'low' : 'active'}`}>{p.status === 'inactive' ? 'Inativo' : 'Ativo'}</span></td><td><button className="table-action" onClick={() => setEditing(p)}><Edit3 size={15}/></button><button className="table-action danger" onClick={() => void removeProduct(p)}><Trash2 size={15}/></button></td></tr>)}</tbody></table>
+          <table><thead><tr><th>Código</th><th>Produto</th><th>Categoria</th><th>Unidade</th><th>Preço Venda</th><th>Estoque</th><th>Status</th><th>Ações</th></tr></thead><tbody>{filtered.map(p => <tr key={p.id}><td>{p.barcode || '-'}</td><td><span className="product-name-cell"><ProductThumbnail imageUrl={p.image_url} name={p.name} category={p.categories?.name || ''}/><span>{p.name}</span></span></td><td>{p.categories?.name || '-'}</td><td>{p.unit}</td><td>{p.sale_price.toLocaleString('pt-BR',{style:'currency',currency:'BRL'})}</td><td>{Number(p.stock).toLocaleString('pt-BR')}</td><td><span className={`status ${p.status === 'inactive' ? 'low' : 'active'}`}>{p.status === 'inactive' ? 'Inativo' : 'Ativo'}</span></td><td><button className="table-action" onClick={() => setEditing(p)}><Edit3 size={15}/></button><button className="table-action danger" onClick={() => void removeProduct(p)}><Trash2 size={15}/></button></td></tr>)}</tbody></table>
         )}
         {!loading && filtered.length === 0 && <div className="table-empty">Nenhum produto encontrado.</div>}
         <div className="table-footer"><span>{filtered.length} produto(s)</span></div>
       </section>
-      <section className="panel import-panel"><div className="import-title"><h1>Importar Produtos</h1><p>Importe produtos em massa via Excel ou CSV</p></div><button className="dropzone" onClick={openImport}><CloudUpload size={52} strokeWidth={1.4}/><strong>Arraste sua planilha aqui</strong><span>ou clique para selecionar</span><small>XLSX ou CSV • Máx. 10MB</small></button><button className="template" onClick={() => downloadTemplate()}><Download size={14}/> Baixar Modelo</button><div className="import-footer"><button onClick={openImport}>Importar <ChevronRight size={15}/></button></div></section>
+      <section className="panel import-panel"><div className="import-title"><h1>Importar Produtos</h1><p>Importe produtos em massa via Excel ou CSV</p></div><button className="dropzone" onClick={openImport}><CloudUpload size={52} strokeWidth={1.4}/><strong>Arraste sua planilha aqui</strong><span>ou clique para selecionar</span><small>XLSX ou CSV • Máx. 10MB</small></button><button className="template" onClick={() => void exportProductsCsv()}><Download size={14}/> Exportar planilha CSV de produtos</button><button className="template" onClick={() => downloadTemplate()}><Download size={14}/> Baixar modelo CSV</button><p className="import-note">A planilha acumula todos os produtos, inclusive os criados das notas de entrada. Importar de volta cadastra e atualiza sem mexer no preço de venda de quem já existe.</p><div className="import-footer"><button onClick={openImport}>Importar <ChevronRight size={15}/></button></div></section>
       {editing !== undefined && <ProductModal product={editing} close={() => setEditing(undefined)} onSaved={refreshProducts} />}
     </div>
   )
@@ -1712,6 +1891,538 @@ function formatBrl(value: number) {
   return value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })
 }
 
+// Fase 2 — entrada automática de compras via DF-e: tudo que a loja compra
+// com NF-e para o CNPJ dela aparece aqui já preenchido. A entrada em
+// estoque só acontece na confirmação explícita e é idempotente no banco.
+type IncomingNote = {
+  id: string
+  environment: string
+  access_key: string
+  document_schema: string
+  status: 'pendente' | 'conferida' | 'entrada_feita' | 'ignorada'
+  situation: string | null
+  issuer_cnpj: string | null
+  issuer_name: string | null
+  number: string | null
+  issued_at: string | null
+  total: number | null
+  manifestation_status: string | null
+  purchase_id: string | null
+}
+type IncomingItem = {
+  id: string
+  note_id: string
+  item_number: number
+  supplier_code: string | null
+  ean: string | null
+  description: string
+  ncm: string | null
+  cest: string | null
+  unit: string
+  quantity: number
+  unit_cost: number
+  total: number
+  product_id: string | null
+}
+type DfeSyncState = {
+  last_nsu: string
+  max_nsu: string
+  has_more: boolean
+  last_synced_at: string | null
+  last_cstat: string | null
+  next_allowed_at: string | null
+}
+
+function DfeEntrySection({ onEntryDone }: { onEntryDone: () => void }) {
+  const [environment, setEnvironment] = useState<'homologacao' | 'producao'>('producao')
+  const [productionConfirmed, setProductionConfirmed] = useState(false)
+  const [autoSync, setAutoSync] = useState(false)
+  const [notes, setNotes] = useState<IncomingNote[]>([])
+  const [items, setItems] = useState<IncomingItem[]>([])
+  const [products, setProducts] = useState<Array<{ id: string; name: string; barcode: string | null }>>([])
+  const [links, setLinks] = useState<Array<{ supplier_id: string; supplier_code: string; product_id: string }>>([])
+  const [suppliers, setSuppliers] = useState<Supplier[]>([])
+  const [syncState, setSyncState] = useState<DfeSyncState | null>(null)
+  const [selectedNoteId, setSelectedNoteId] = useState('')
+  const [matches, setMatches] = useState<Record<string, string>>({})
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+
+  async function loadDfe() {
+    if (!supabase) return
+    const membership = await getCurrentStoreMembership()
+    const [notesResult, stateResult, productsResult, linksResult, suppliersResult] = await Promise.all([
+      supabase.from('incoming_nfe_notes')
+        .select('id,environment,access_key,document_schema,status,situation,issuer_cnpj,issuer_name,number,issued_at,total,manifestation_status,purchase_id')
+        .eq('environment', environment)
+        .order('created_at', { ascending: false })
+        .limit(50),
+      supabase.from('fiscal_dfe_sync_state')
+        .select('last_nsu,max_nsu,has_more,last_synced_at,last_cstat,next_allowed_at')
+        .eq('store_id', membership.store_id)
+        .eq('environment', environment)
+        .maybeSingle(),
+      supabase.from('products').select('id,name,barcode').eq('status', 'active').order('name'),
+      supabase.from('supplier_product_links').select('supplier_id,supplier_code,product_id'),
+      supabase.from('suppliers').select('id,store_id,name,document,email,phone,notes,is_active'),
+    ])
+    if (notesResult.error) {
+      setError('Aplique a migration da Fase 2 (202612260011) para habilitar a entrada automática DF-e.')
+      return
+    }
+    const loadedNotes = (notesResult.data || []) as IncomingNote[]
+    setNotes(loadedNotes)
+    setSyncState((stateResult.data || null) as DfeSyncState | null)
+    setProducts((productsResult.data || []) as typeof products)
+    setLinks((linksResult.data || []) as typeof links)
+    setSuppliers((suppliersResult.data || []) as Supplier[])
+    if (loadedNotes.length) {
+      const { data: loadedItems } = await supabase.from('incoming_nfe_items')
+        .select('id,note_id,item_number,supplier_code,ean,description,ncm,cest,unit,quantity,unit_cost,total,product_id')
+        .in('note_id', loadedNotes.map(note => note.id))
+        .order('item_number')
+      setItems((loadedItems || []) as IncomingItem[])
+    } else {
+      setItems([])
+    }
+  }
+
+  useEffect(() => { void loadDfe().catch(loadError => setError(loadError.message)) }, [environment])
+
+  async function storeIdentity() {
+    const membership = await getCurrentStoreMembership()
+    if (membership.role !== 'owner') {
+      throw new Error('Somente o proprietário pode buscar e manifestar notas na SEFAZ.')
+    }
+    const { data: store, error: storeError } = await supabase!
+      .from('stores').select('cnpj,state_code').eq('id', membership.store_id).maybeSingle()
+    if (storeError || !store?.cnpj) throw new Error('Configure o CNPJ da loja antes de buscar notas.')
+    return { membership, cnpj: onlyDigits(store.cnpj), uf: (store.state_code || 'MA').toUpperCase() }
+  }
+
+  async function searchNotes() {
+    if (!supabase || busy) return
+    if (environment === 'producao' && !productionConfirmed) {
+      setError('Confirme a busca em produção para ver as compras reais da loja.')
+      return
+    }
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      const { cnpj, uf } = await storeIdentity()
+      let lastNsu = syncState?.last_nsu || '000000000000000'
+      let imported = 0
+      let pages = 0
+      let hasMore = false
+      do {
+        const response = await bridgeFetch('/fiscal/nfe/distribute', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            environment, productionConfirmed, cnpj, uf, ultNSU: lastNsu,
+          }),
+        })
+        const result = await response.json() as Record<string, unknown>
+        if (!response.ok || result.success !== true) {
+          throw new Error(typeof result.error === 'string' ? result.error : 'A SEFAZ não retornou documentos.')
+        }
+        if (!Array.isArray(result.itens) || typeof result.ultNSU !== 'string'
+          || typeof result.maxNSU !== 'string' || typeof result.temMais !== 'boolean') {
+          throw new Error('Resposta da SEFAZ em formato inválido; nada foi gravado desta página.')
+        }
+        const { data: inserted, error: saveError } = await supabase.rpc('store_incoming_nfe_distribution', {
+          p_environment: environment,
+          p_ult_nsu: result.ultNSU,
+          p_max_nsu: result.maxNSU,
+          p_tem_mais: result.temMais,
+          p_items: result.itens,
+        })
+        if (saveError) throw new Error(saveError.message)
+        imported += Number(inserted || 0)
+        pages += 1
+        lastNsu = result.ultNSU
+        hasMore = result.temMais
+        if (result.cStat === '137') {
+          setMessage(String(result.message || 'Nenhuma nota nova na SEFAZ.'))
+          break
+        }
+        if (hasMore) await new Promise(resolve => window.setTimeout(resolve, 1000))
+      } while (hasMore && pages < 10)
+      if (imported > 0) {
+        setMessage(`${imported} documento(s) novo(s) recebido(s). Confira as notas pendentes abaixo.`)
+      } else if (!hasMore) {
+        setMessage(message || 'Busca concluída; nenhuma nota nova.')
+      }
+      await loadDfe()
+    } catch (searchError) {
+      setError(searchError instanceof Error ? searchError.message : 'Não foi possível buscar notas na SEFAZ.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // Busca periódica segura enquanto a tela estiver aberta: no máximo a
+  // cada 65 minutos, respeitando o limite da SEFAZ após cStat 137.
+  useEffect(() => {
+    if (!autoSync) return
+    const timer = window.setInterval(() => { void searchNotes() }, 65 * 60 * 1000)
+    return () => window.clearInterval(timer)
+  })
+
+  async function manifest(note: IncomingNote, type: string) {
+    if (!supabase || busy) return
+    if (environment === 'producao' && !productionConfirmed) {
+      setError('Confirme a operação em produção antes de manifestar.')
+      return
+    }
+    let justification: string | undefined
+    if (type === 'naoRealizada') {
+      justification = window.prompt('Justificativa da operação não realizada (15 a 255 caracteres):') || undefined
+      if (!justification || justification.trim().length < 15) {
+        setError('Operação não realizada exige justificativa de pelo menos 15 caracteres.')
+        return
+      }
+    }
+    setBusy(true)
+    setError('')
+    try {
+      const { cnpj, uf } = await storeIdentity()
+      const response = await bridgeFetch('/fiscal/nfe/manifest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          environment, productionConfirmed, type,
+          accessKey: note.access_key, cnpj, justification,
+        }),
+      })
+      const result = await response.json() as Record<string, unknown>
+      if (!response.ok || result.success !== true) {
+        throw new Error(typeof result.error === 'string' ? result.error : 'A SEFAZ recusou a manifestação.')
+      }
+      const { error: recordError } = await supabase.rpc('record_incoming_nfe_manifestation', {
+        p_note_id: note.id, p_type: type, p_cstat: String(result.cStat || ''),
+      })
+      if (recordError) throw new Error(recordError.message)
+      setMessage(`Manifestação registrada na SEFAZ (cStat ${String(result.cStat || '')}).`)
+      if (type === 'ciencia') {
+        // Ciência libera o XML completo: baixa pela chave e grava os itens.
+        const download = await bridgeFetch('/fiscal/nfe/distribute', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            environment, productionConfirmed, cnpj, uf,
+            mode: 'chave', accessKey: note.access_key,
+          }),
+        })
+        const downloadResult = await download.json() as Record<string, unknown>
+        if (download.ok && Array.isArray(downloadResult.itens) && downloadResult.itens.length) {
+          const { error: saveError } = await supabase.rpc('store_incoming_nfe_distribution', {
+            p_environment: environment,
+            p_ult_nsu: syncState?.last_nsu || '000000000000000',
+            p_max_nsu: syncState?.max_nsu || '000000000000000',
+            p_tem_mais: syncState?.has_more || false,
+            p_items: downloadResult.itens,
+          })
+          if (saveError) throw new Error(saveError.message)
+          setMessage('Ciência registrada e XML completo baixado. Os itens já estão preenchidos para conferência.')
+        } else {
+          setMessage(String(downloadResult.message || 'Ciência registrada. O XML completo ainda não foi liberado; busque de novo em alguns minutos.'))
+        }
+      }
+      await loadDfe()
+    } catch (manifestError) {
+      setError(manifestError instanceof Error ? manifestError.message : 'Não foi possível manifestar a nota.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function suggestedProductId(item: IncomingItem, note: IncomingNote) {
+    if (matches[item.id]) return matches[item.id]
+    if (item.product_id) return item.product_id
+    if (item.ean) {
+      const byEan = products.filter(product => onlyDigits(product.barcode || '') === item.ean)
+      if (byEan.length === 1) return byEan[0].id
+    }
+    const supplier = suppliers.find(entry => onlyDigits(entry.document || '') === onlyDigits(note.issuer_cnpj || ''))
+    if (supplier && item.supplier_code) {
+      const link = links.find(entry =>
+        entry.supplier_id === supplier.id && entry.supplier_code === item.supplier_code)
+      if (link) return link.product_id
+    }
+    return ''
+  }
+
+  async function confirmEntry(note: IncomingNote) {
+    if (!supabase || busy) return
+    const noteItems = items.filter(item => item.note_id === note.id)
+    setBusy(true)
+    setError('')
+    try {
+      const { error: entryError } = await supabase.rpc('confirm_incoming_nfe_entry', {
+        p_note_id: note.id,
+        p_item_matches: noteItems.map(item => ({
+          item_id: item.id,
+          product_id: suggestedProductId(item, note) || null,
+          create_product: !suggestedProductId(item, note),
+        })),
+      })
+      if (entryError) throw new Error(entryError.message)
+      setMessage('Entrada feita: estoque e custo médio atualizados. Produto novo nasceu com perfil tributário pré-preenchido, aguardando confirmação do contador.')
+      await loadDfe()
+      onEntryDone()
+    } catch (entryError) {
+      setError(entryError instanceof Error ? entryError.message : 'Não foi possível dar entrada na nota.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function setNoteStatus(note: IncomingNote, status: string) {
+    if (!supabase || busy) return
+    setBusy(true)
+    setError('')
+    const { error: statusError } = await supabase.rpc('set_incoming_nfe_note_status', {
+      p_note_id: note.id, p_status: status,
+    })
+    setBusy(false)
+    if (statusError) {
+      setError(statusError.message)
+      return
+    }
+    await loadDfe()
+  }
+
+  // DANFE em PDF junto da nota: o XML completo guardado (gzip/base64) é
+  // descompactado aqui e o PDF é gerado localmente pelo desktop (bridge),
+  // sem certificado e sem consultar a SEFAZ de novo.
+  async function fetchNoteXml(note: IncomingNote) {
+    const { data, error: xmlError } = await supabase!
+      .from('incoming_nfe_notes')
+      .select('full_xml_compressed')
+      .eq('id', note.id)
+      .maybeSingle()
+    if (xmlError) throw new Error(xmlError.message)
+    const compressed = (data as { full_xml_compressed: string | null } | null)?.full_xml_compressed
+    if (!compressed) {
+      throw new Error('Esta nota ainda não tem o XML completo. Dê ciência da operação e baixe o XML para ver o DANFE.')
+    }
+    const bytes = Uint8Array.from(atob(compressed), char => char.charCodeAt(0))
+    const stream = new Blob([bytes]).stream()
+      .pipeThrough(new DecompressionStream('gzip'))
+    return new Response(stream).text()
+  }
+
+  async function fetchNoteDanfe(note: IncomingNote) {
+    const xml = await fetchNoteXml(note)
+    const response = await bridgeFetch('/fiscal/danfe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ xml, accessKey: note.access_key }),
+    })
+    const result = await response.json() as Record<string, unknown>
+    if (!response.ok || result.success !== true || typeof result.danfeBase64 !== 'string') {
+      throw new Error(typeof result.error === 'string' ? result.error : 'Não foi possível gerar o DANFE desta nota.')
+    }
+    return new Blob(
+      [Uint8Array.from(atob(result.danfeBase64), char => char.charCodeAt(0))],
+      { type: 'application/pdf' },
+    )
+  }
+
+  async function openNoteDanfe(note: IncomingNote, print: boolean) {
+    if (!supabase || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      const blob = await fetchNoteDanfe(note)
+      const url = URL.createObjectURL(blob)
+      const opened = window.open(url, '_blank', 'noopener,noreferrer')
+      if (!opened) {
+        // Popup bloqueado: baixa o PDF para a usuária abrir e imprimir.
+        const link = document.createElement('a')
+        link.href = url
+        link.download = `DANFE-${note.access_key}.pdf`
+        link.click()
+        setMessage('O navegador bloqueou a janela do DANFE; o PDF foi baixado.')
+      } else if (print) {
+        opened.addEventListener('load', () => opened.print())
+      }
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+    } catch (danfeError) {
+      setError(danfeError instanceof Error ? danfeError.message : 'Não foi possível gerar o DANFE desta nota.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function downloadNoteXml(note: IncomingNote) {
+    if (!supabase || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      const xml = await fetchNoteXml(note)
+      const url = URL.createObjectURL(new Blob([xml], { type: 'application/xml' }))
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `${note.access_key}.xml`
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+    } catch (xmlError) {
+      setError(xmlError instanceof Error ? xmlError.message : 'Não foi possível baixar o XML desta nota.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const statusLabel: Record<IncomingNote['status'], string> = {
+    pendente: 'Pendente',
+    conferida: 'Conferida',
+    entrada_feita: 'Entrada feita',
+    ignorada: 'Ignorada',
+  }
+  const selectedNote = notes.find(note => note.id === selectedNoteId)
+
+  return <section className="panel business-panel">
+    <div className="panel-head"><h2>Notas de compra recebidas (DF-e)</h2></div>
+    <p className="business-note">
+      Tudo que a loja comprar com NF-e para o CNPJ dela aparece aqui já preenchido.
+      Compra sem nota não aparece. A SEFAZ limita a frequência da busca: sem notas
+      novas, a próxima busca só depois de 1 hora.
+    </p>
+    {error && <div className="auth-message">{error}</div>}
+    {message && <div className="auth-message import-result">{message}</div>}
+    <div className="form-grid business-form-grid">
+      <label>Ambiente
+        <select value={environment} onChange={event => setEnvironment(event.target.value as typeof environment)}>
+          <option value="producao">Produção (compras reais)</option>
+          <option value="homologacao">Homologação (teste)</option>
+        </select>
+      </label>
+      {environment === 'producao' && <label className="wide">
+        <input type="checkbox" checked={productionConfirmed}
+          onChange={event => setProductionConfirmed(event.target.checked)} />
+        Confirmo buscar e manifestar notas reais da loja em produção
+      </label>}
+      <label className="wide">
+        <input type="checkbox" checked={autoSync}
+          onChange={event => setAutoSync(event.target.checked)} />
+        Buscar automaticamente a cada 65 minutos com esta tela aberta
+      </label>
+    </div>
+    <div className="purchase-submit-row">
+      <button type="button" className="auth-submit" disabled={busy} onClick={() => void searchNotes()}>
+        {busy ? 'Buscando...' : 'Buscar notas na SEFAZ'}
+      </button>
+      <small>
+        {syncState?.last_synced_at
+          ? `Última busca: ${new Date(syncState.last_synced_at).toLocaleString('pt-BR')} • NSU ${syncState.last_nsu} de ${syncState.max_nsu}${syncState.has_more ? ' • há mais notas' : ''}${syncState.last_cstat ? ` • cStat ${syncState.last_cstat}` : ''}`
+          : 'Nenhuma busca feita ainda neste ambiente.'}
+      </small>
+    </div>
+    {notes.length === 0
+      ? <div className="table-empty">Nenhuma nota recebida neste ambiente.</div>
+      : <div className="business-table-scroll"><table>
+        <thead><tr><th>Fornecedor</th><th>Nota</th><th>Emissão</th><th>Total</th><th>Status</th><th>Ações</th></tr></thead>
+        <tbody>{notes.map(note => <tr key={note.id}>
+          <td>{note.issuer_name || note.issuer_cnpj || '-'}</td>
+          <td>{note.number || note.access_key.slice(-9)}{note.document_schema === 'resNFe' ? ' (resumo)' : ''}</td>
+          <td>{note.issued_at ? new Date(note.issued_at).toLocaleDateString('pt-BR') : '-'}</td>
+          <td>{note.total !== null ? formatBrl(Number(note.total)) : '-'}</td>
+          <td>{statusLabel[note.status]}{note.manifestation_status ? ` • ${note.manifestation_status}` : ''}</td>
+          <td>
+            <button type="button" className="table-action" disabled={busy}
+              onClick={() => setSelectedNoteId(selectedNoteId === note.id ? '' : note.id)}>
+              {selectedNoteId === note.id ? 'Fechar' : 'Conferir'}
+            </button>
+          </td>
+        </tr>)}</tbody>
+      </table></div>}
+    {selectedNote && <div className="purchase-lines">
+      <h3>Nota {selectedNote.number || ''} — {selectedNote.issuer_name || ''}</h3>
+      <small>Chave: {selectedNote.access_key}</small>
+      <div className="purchase-submit-row">
+        <button type="button" className="secondary-button"
+          disabled={busy || selectedNote.document_schema !== 'procNFe'}
+          title={selectedNote.document_schema !== 'procNFe'
+            ? 'Dê ciência da operação e baixe o XML completo para ver o DANFE.'
+            : 'Abrir o DANFE em PDF, pronto para imprimir'}
+          onClick={() => void openNoteDanfe(selectedNote, false)}>
+          Ver DANFE (PDF)
+        </button>
+        <button type="button" className="secondary-button"
+          disabled={busy || selectedNote.document_schema !== 'procNFe'}
+          title={selectedNote.document_schema !== 'procNFe'
+            ? 'Dê ciência da operação e baixe o XML completo para imprimir o DANFE.'
+            : 'Abrir o DANFE em PDF já chamando a impressão'}
+          onClick={() => void openNoteDanfe(selectedNote, true)}>
+          Imprimir DANFE
+        </button>
+        <button type="button" className="secondary-button"
+          disabled={busy || selectedNote.document_schema !== 'procNFe'}
+          title={selectedNote.document_schema !== 'procNFe'
+            ? 'Dê ciência da operação e baixe o XML completo primeiro.'
+            : 'Baixar o XML autorizado da nota'}
+          onClick={() => void downloadNoteXml(selectedNote)}>
+          Baixar XML
+        </button>
+        {selectedNote.document_schema !== 'procNFe' &&
+          <small>DANFE e XML ficam disponíveis depois de dar ciência e baixar o XML completo.</small>}
+      </div>
+      {selectedNote.document_schema === 'resNFe' && <>
+        <p className="business-note">Só o resumo chegou. Dê ciência da operação para baixar o XML completo com os itens.</p>
+        <button type="button" className="secondary-button" disabled={busy}
+          onClick={() => void manifest(selectedNote, 'ciencia')}>
+          Dar ciência e baixar XML completo
+        </button>
+      </>}
+      {items.filter(item => item.note_id === selectedNote.id).map(item => {
+        const suggested = suggestedProductId(item, selectedNote)
+        return <div className="purchase-line" key={item.id}>
+          <span>
+            <strong>{item.description}</strong><br />
+            <small>
+              {item.quantity} {item.unit} × {formatBrl(Number(item.unit_cost))}
+              {item.ncm ? ` • NCM ${item.ncm}` : ''}{item.cest ? ` • CEST ${item.cest}` : ''}
+              {item.ean ? ` • EAN ${item.ean}` : ' • sem EAN'}
+            </small>
+          </span>
+          <label>Produto da loja
+            <select value={suggested} disabled={selectedNote.status === 'entrada_feita'}
+              onChange={event => setMatches(current => ({ ...current, [item.id]: event.target.value }))}>
+              <option value="">Cadastrar produto novo da nota</option>
+              {products.map(product => <option key={product.id} value={product.id}>{product.name}</option>)}
+            </select>
+          </label>
+          <strong>{formatBrl(Number(item.total))}</strong>
+        </div>
+      })}
+      {selectedNote.status !== 'entrada_feita' && <div className="purchase-submit-row">
+        {selectedNote.document_schema === 'procNFe' && <button type="button" className="auth-submit" disabled={busy}
+          onClick={() => void confirmEntry(selectedNote)}>
+          Confirmar entrada em estoque
+        </button>}
+        <button type="button" className="secondary-button" disabled={busy}
+          onClick={() => void manifest(selectedNote, 'confirmacao')}>
+          Confirmar operação na SEFAZ
+        </button>
+        <button type="button" className="secondary-button" disabled={busy}
+          onClick={() => void manifest(selectedNote, 'desconhecimento')}>
+          Desconhecer operação
+        </button>
+        <button type="button" className="secondary-button" disabled={busy}
+          onClick={() => void setNoteStatus(selectedNote, selectedNote.status === 'ignorada' ? 'pendente' : 'ignorada')}>
+          {selectedNote.status === 'ignorada' ? 'Voltar para pendente' : 'Ignorar nota'}
+        </button>
+      </div>}
+      {selectedNote.status === 'entrada_feita' &&
+        <p className="business-note">Entrada já feita nesta nota; confirmar de novo não duplica o estoque.</p>}
+    </div>}
+  </section>
+}
+
 export function PurchasesPage() {
   const [suppliers, setSuppliers] = useState<Supplier[]>([])
   const [products, setProducts] = useState<PurchaseProduct[]>([])
@@ -1825,7 +2536,8 @@ export function PurchasesPage() {
   }
 
   return <>
-    <div className="title-row"><div><span className="title-icon"><Receipt size={21}/></span><div><h1>Compras</h1><p>Recebimento integral, estoque e custo médio ponderado</p></div></div></div>
+    <div className="title-row"><div><span className="title-icon"><Receipt size={21}/></span><div><h1>Compras</h1><p>Notas recebidas da SEFAZ, recebimento, estoque e custo médio ponderado</p></div></div></div>
+    <DfeEntrySection onEntryDone={() => void load()}/>
     <section className="panel purchase-form-panel">
       <h2>Registrar recebimento de mercadorias</h2>
       <p className="business-note">Ao confirmar, a compra é registrada integralmente, o estoque é atualizado e o custo médio é recalculado na mesma transação.</p>
@@ -2928,7 +3640,7 @@ function PDV({ onOpenCashRegister, onOpenNfeForSale }: {
             setQuery('')
           }
         }
-      }} placeholder="Busque ou leia o código de barras..." /></div><div className="pdv-product-list">{filtered.map(product => <button key={product.id} onClick={() => addProduct(product)}><ProductThumbnail imageUrl={product.image_url} isWeighed={product.is_weighed}/><span><strong>{product.name}</strong><small>{product.barcode || 'Sem código'} • Estoque {Number(product.stock).toLocaleString('pt-BR')}</small></span><b>{Number(product.sale_price).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}{product.is_weighed ? '/kg' : ''}</b></button>)}</div></section>
+      }} placeholder="Busque ou leia o código de barras..." /></div><div className="pdv-product-list">{filtered.map(product => <button key={product.id} onClick={() => addProduct(product)}><ProductThumbnail imageUrl={product.image_url} name={product.name} category={product.categories?.name || ''} large/><span><strong>{product.name}</strong><small>{product.barcode || 'Sem código'} • Estoque {Number(product.stock).toLocaleString('pt-BR')}</small></span><b>{Number(product.sale_price).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}{product.is_weighed ? '/kg' : ''}</b></button>)}</div></section>
       <section className="panel pdv-cart"><h2>Itens da venda</h2><div className="cart-list">{cart.length === 0 ? <div className="table-empty">Carrinho vazio</div> : cart.map((item, index) => <div className="cart-row" key={item.id}><div><strong>{item.name}</strong><small>{Number(item.sale_price).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</small></div><input ref={index === 0 ? firstQuantityRef : undefined} type="number" min={item.is_weighed ? '0.001' : '1'} step={item.is_weighed ? '0.001' : '1'} value={item.quantity} onChange={e => setQuantity(item.id, Number(e.target.value))}/><b>{(item.sale_price * item.quantity).toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</b><button onClick={() => setCart(current => current.filter(product => product.id !== item.id))}><Trash2 size={14}/></button></div>)}</div>
       <div className="cart-totals"><label>Desconto<input type="number" min="0" step="0.01" value={discount} onChange={e => setDiscount(e.target.value)}/></label><div><span>Subtotal</span><b>{subtotal.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</b></div><div className="total-row"><span>Total</span><strong>{total.toLocaleString('pt-BR', { style:'currency', currency:'BRL' })}</strong></div></div>
       <div className="payment-options">{(['cash','debit','credit','pix','store_credit'] as const).map(method => <button key={method} className={payment === method ? 'active' : ''} onClick={() => choosePayment(method)}>{method === 'cash' ? 'Dinheiro' : method === 'debit' ? 'Débito' : method === 'credit' ? 'Crédito' : method === 'pix' ? 'Pix' : 'Fiado'}</button>)}</div>
@@ -3027,7 +3739,7 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
   const [bridgeError, setBridgeError] = useState('')
   const [hasCertificate, setHasCertificate] = useState(false)
   const [certificateMetadata, setCertificateMetadata] = useState<NfeLocalCertificateStatus | null>(null)
-  const [documents, setDocuments] = useState<Array<{id:string;document_type:'nfce'|'nfe';number:number;series:number;status:string;environment:string;created_at:string;access_key:string|null;protocol:string|null}>>([])
+  const [documents, setDocuments] = useState<Array<{id:string;document_type:'nfce'|'nfe';number:number;series:number;status:string;environment:string;created_at:string;access_key:string|null;protocol:string|null;sale_id?:string|null;sefaz_status?:string|null;sefaz_message?:string|null;reconciliation_status?:string|null}>>([])
   const [documentsLoaded, setDocumentsLoaded] = useState(!supabase)
   const [documentsLoadError, setDocumentsLoadError] = useState(supabase ? '' : 'Supabase não está configurado.')
   const [taxProfileSummary, setTaxProfileSummary] = useState<{
@@ -3256,9 +3968,9 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
   async function loadFiscalDocuments() {
     if (!supabase) return
     const { data, error } = await supabase.from('fiscal_documents')
-      .select('id,document_type,number,series,status,environment,created_at,access_key,protocol')
+      .select('id,document_type,number,series,status,environment,created_at,access_key,protocol,sale_id,sefaz_status,sefaz_message,reconciliation_status')
       .order('created_at', { ascending: false })
-      .limit(10)
+      .limit(50)
     if (error) {
       setDocumentsLoaded(true)
       setDocumentsLoadError(error.message)
@@ -3286,7 +3998,7 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
         attestationPayload.accessKey !== result.accessKey ||
         attestationPayload.protocol !== result.protocol ||
         (documentType === 'nfce' && (
-          attestationPayload.version !== 2 ||
+          ![2, 3].includes(attestationPayload.version) ||
           (attestationPayload as NfceAuthorizedResult['authorizationAttestation']['payload'])
             .documentType !== 'nfce' ||
           !(result as NfceAuthorizedResult).qrCode
@@ -3621,12 +4333,11 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
         .from('fiscal_documents')
         .select('id,status')
         .eq('sale_id', sale.id)
-        .eq('document_type', 'nfe')
         .in('status', ['pending', 'transmitting', 'authorized', 'contingency'])
         .limit(1)
       if (existingNfeError) throw new Error(`Não foi possível verificar duplicidade da venda: ${existingNfeError.message}`)
       if (existingNfeDocuments && existingNfeDocuments.length > 0) {
-        throw new Error('Esta venda já possui NF-e preparada, pendente ou autorizada. Não é permitido iniciar nova NF-e para ela.')
+        throw new Error('Esta venda já possui documento fiscal pendente ou autorizado. Não é permitido iniciar nova nota para ela.')
       }
 
       await runNfeEmissionPreflight(sale, company)
@@ -3648,6 +4359,7 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           documentId: reservedDocumentId,
+          supabase: await getBridgeSupabaseSession(),
           ...buildNfeRequestPayload(sale, company, {
             environment: 'homologacao',
             crt: form.nfeCrt,
@@ -3658,10 +4370,12 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
             presencaComprador: form.nfeBuyerPresence,
           }),
         }),
-      })
+      }, 120000)
       const result = await response.json()
       if (!response.ok || !result.success) {
-        const status = result.status === 'rejected'
+        const status = result.status === 'denied'
+          ? 'denied'
+          : result.status === 'rejected'
           ? 'rejected'
           : result.status === 'transmission_error' || result.status === 'not_authorized'
             ? 'transmitting'
@@ -3692,8 +4406,10 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
         return
       }
 
-      const saved = await persistAuthorizedNfe(reservedDocumentId, membership.store_id, result as NfeAuthorizedResult)
+      // A15: chave/XML ja persistidos pelo bridge antes da transmissao; se o
+      // registro do autorizado falhar, o catch nao pode regravar por cima.
       documentResultRecorded = true
+      const saved = await persistAuthorizedNfe(reservedDocumentId, membership.store_id, result as NfeAuthorizedResult)
       if (!saved.uploadErrorMessage) downloadNfeDanfe(saved.danfe, result.accessKey)
       await loadFiscalDocuments()
       setMessage(saved.uploadErrorMessage
@@ -3740,8 +4456,9 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
           documentId: document.id,
           accessKey: document.access_key,
           signedXml: savedDocument.xml_signed,
+          supabase: await getBridgeSupabaseSession(),
         }),
-      })
+      }, 120000)
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || 'A consulta à SEFAZ falhou.')
       if (!result.success) {
@@ -4283,17 +5000,34 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
           fiscalConfiguration.nfce_authorization_mode !== nfceEnvironment) {
         throw new Error(`Emissão bloqueada: habilite explicitamente a NFC-e em ${nfceEnvironment}.`)
       }
+      // C10 (web): em producao, perfil tributario confirmado e CEST definido
+      // sao exigidos ANTES de reservar numeracao (banco e bridge repetem).
+      if (nfceEnvironment === 'producao') {
+        const profileMissing: string[] = []
+        for (const item of sale.sale_items) {
+          const missing = getNfeSalesProfileMissingFields(
+            salesProfileFor(item.products), form.nfeCrt,
+          )
+          profileMissing.push(...missing.map(field => `${item.name}: ${field}`))
+        }
+        if (profileMissing.length) {
+          throw new Error(
+            'NFC-e de produção bloqueada: perfil tributário não confirmado. ' +
+            `Pendências: ${[...new Set(profileMissing)].join(', ')}. ` +
+            'Nenhuma numeração foi reservada.',
+          )
+        }
+      }
+      // A16: unicidade fiscal por venda entre modelos e ambientes.
       const { data: existingDocuments, error: existingError } = await supabase
         .from('fiscal_documents')
-        .select('id,status')
+        .select('id,status,document_type,environment')
         .eq('sale_id', sale.id)
-        .eq('document_type', 'nfce')
-        .eq('environment', nfceEnvironment)
         .in('status', ['pending', 'transmitting', 'authorized', 'contingency'])
         .limit(1)
       if (existingError) throw new Error(`Não foi possível verificar duplicidade da venda: ${existingError.message}`)
       if (existingDocuments && existingDocuments.length > 0) {
-        throw new Error('Esta venda já possui NFC-e pendente ou autorizada neste ambiente. Consulte o documento em vez de retransmitir.')
+        throw new Error('Esta venda já possui documento fiscal pendente ou autorizado. Consulte o documento em vez de retransmitir.')
       }
 
       if (!await testNfceConnection()) {
@@ -4322,6 +5056,7 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           documentId: reservedDocumentId,
+          supabase: await getBridgeSupabaseSession(),
           ...buildNfeRequestPayload(sale, company, {
             environment: nfceEnvironment,
             productionConfirmed: productionConfirmationFlag(),
@@ -4335,11 +5070,13 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
             name: nfceConsumerName.trim(),
           }),
         }),
-      })
+      }, 120000)
       const result = await response.json()
       if (!response.ok || !result.success) {
-        const status = result.status === 'rejected' || result.status === 'denied'
-          ? 'rejected'
+        const status = result.status === 'denied'
+          ? 'denied'
+          : result.status === 'rejected'
+            ? 'rejected'
           : result.status === 'transmission_error' || result.status === 'not_authorized'
             ? 'transmitting'
             : 'not_transmitted'
@@ -4369,13 +5106,13 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
         return
       }
 
+      documentResultRecorded = true
       const saved = await persistAuthorizedFiscal(
         reservedDocumentId,
         membership.store_id,
         result as NfceAuthorizedResult,
         'nfce',
       )
-      documentResultRecorded = true
       setLastNfceResult({
         accessKey: result.accessKey,
         protocol: result.protocol,
@@ -4432,14 +5169,15 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
           environment,
           productionConfirmed: environment === 'producao',
           uf: company?.state_code || 'MA',
+          supabase: await getBridgeSupabaseSession(),
         }),
-      })
+      }, 120000)
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || 'A consulta à SEFAZ falhou.')
       if (!result.success) {
         const { error: updateError } = await supabase.rpc('record_nfce_result', {
           p_document_id: document.id,
-          p_status: result.status === 'denied' ? 'rejected' : 'transmitting',
+          p_status: result.status === 'denied' ? 'denied' : 'transmitting',
           p_access_key: document.access_key,
           p_xml_signed: savedDocument.xml_signed,
           p_sefaz_status: ['100', '150'].includes(result.sefazStatus)
@@ -4514,9 +5252,9 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
       }
       const { data: fiscalDocuments, error: fiscalDocumentsError } = await supabase!
         .from('fiscal_documents')
-        .select('id,document_type,number,series,status,environment,created_at,access_key,protocol')
+        .select('id,document_type,number,series,status,environment,created_at,access_key,protocol,sale_id,sefaz_status,sefaz_message,reconciliation_status')
         .order('created_at', { ascending: false })
-        .limit(10)
+        .limit(50)
       setDocumentsLoaded(true)
       setDocumentsLoadError(fiscalDocumentsError?.message || '')
       const [dfeStateResult, incomingDocumentsResult] = await Promise.all([
@@ -5162,22 +5900,33 @@ function FiscalPage({ onOpenTaxReview, initialSaleId = '', initialRecipient }: {
         <button className="auth-submit fiscal-save" disabled={saving}>{saving ? 'Salvando...' : 'Salvar configuração NF-e'}</button>
         <div className="fiscal-documents">
           <h2>Documentos fiscais recentes</h2>
+          <button type="button" onClick={() => void loadFiscalDocuments().catch(error => setMessage(error instanceof Error ? error.message : 'Não foi possível atualizar os documentos fiscais.'))}>
+            Atualizar documentos
+          </button>
+          <p><small>Documento autorizado com reconciliação pendente ainda não foi confirmado por consulta direta à SEFAZ/DF-e; a atestação do desktop, sozinha, não é prova de autorização.</small></p>
           {displayedDocuments.length === 0 ? (
             <p>{documentsLoadError ? `Falha ao carregar documentos fiscais: ${documentsLoadError}` : documentsLoaded ? 'Nenhum documento fiscal gerado.' : 'Carregando documentos fiscais...'}</p>
           ) : (
             <table>
-              <thead><tr><th>Documento</th><th>Série/Número</th><th>Ambiente</th><th>Status</th><th>Ação</th></tr></thead>
+              <thead><tr><th>Documento</th><th>Série/Número</th><th>Ambiente</th><th>Status</th><th>Chave / Protocolo</th><th>Reconciliação</th><th>Motivo SEFAZ</th><th>Ação</th></tr></thead>
               <tbody>{displayedDocuments.map(document => (
                 <tr key={document.id}>
                   <td>{document.document_type === 'nfe' ? 'NF-e' : 'NFC-e'}</td>
                   <td>{document.series}/{document.number}</td>
                   <td>{document.environment}</td>
                   <td>{document.status}</td>
+                  <td><small>{document.access_key || 'sem chave'}{document.protocol ? ` / ${document.protocol}` : ''}</small></td>
+                  <td>{document.status === 'authorized'
+                    ? (document.reconciliation_status === 'reconciled' ? 'reconciliado' : 'não reconciliado')
+                    : '-'}</td>
+                  <td><small>{document.sefaz_status ? `cStat ${document.sefaz_status} ` : ''}{document.sefaz_message || ''}</small></td>
                   <td>
                     {document.status === 'transmitting' && document.access_key
                         ? <button type="button" disabled={emittingTestNfe || emittingNfce} onClick={() => void (document.document_type === 'nfce' ? consultNfceDocument(document) : consultNfeDocument(document))}>Consultar SEFAZ</button>
+                        : document.status === 'transmitting'
+                          ? <small>Pendente sem chave: não retransmita; verifique no portal da SEFAZ e com o suporte antes de liberar a venda.</small>
                         : document.status === 'authorized' && document.access_key
-                          ? <button type="button" onClick={() => void downloadStoredNfeDanfe(document)}>Baixar DANFE</button>
+                          ? <button type="button" onClick={() => void downloadStoredNfeDanfe(document)}>Ver DANFE (PDF)</button>
                         : '-'}
                   </td>
                 </tr>
@@ -5375,14 +6124,13 @@ function Placeholder({ setPage }: { setPage: (page: Page) => void }) {
   )
 }
 
-async function downloadTemplate() {
-  const columns = ['codigo_barras','nome','descricao','marca','categoria','unidade','preco_custo','preco_venda','estoque_inicial','estoque_minimo','produto_pesavel','ncm','cest','cfop','cst_csosn']
-  const { default: writeXlsxFile } = await import('write-excel-file/browser')
-  const xlsx = await writeXlsxFile(
-    [[...columns], ['7891000000001','Produto exemplo','','Marca','Categoria','UN','0','0','0','0','0','','','','']],
-    { sheet: 'Produtos', columns: columns.map(() => ({ width: 18 })) },
-  )
-  await xlsx.toFile('modelo_produtos.xlsx')
+function downloadTemplate() {
+  const url = URL.createObjectURL(new Blob([buildProductsCsvTemplate()], { type: 'text/csv;charset=utf-8' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'modelo_produtos.csv'
+  link.click()
+  URL.revokeObjectURL(url)
 }
 
 function parseProductImportResult(value: unknown): {
@@ -5418,11 +6166,31 @@ function parseProductImportResult(value: unknown): {
 
 function ImportModal({ close }: { close: () => void }) {
   const [rows, setRows] = useState<Record<string, unknown>[]>([])
+  const [csvRows, setCsvRows] = useState<ProductCsvRow[]>([])
+  const [csvErrors, setCsvErrors] = useState<Array<{ row: number; reason: string }>>([])
+  const [existing, setExisting] = useState<Array<{ id: string; barcode: string | null; name: string; salePrice: number }>>([])
   const [filename, setFilename] = useState('')
   const [error, setError] = useState('')
   const [importing, setImporting] = useState(false)
   const [result, setResult] = useState('')
   const [failedRows, setFailedRows] = useState<Array<{row:number;reason:string}>>([])
+
+  useEffect(() => {
+    if (!supabase) return
+    void supabase.from('products').select('id,barcode,name,sale_price').then(({ data }) => {
+      setExisting((data || []).map(product => ({
+        id: product.id as string,
+        barcode: product.barcode as string | null,
+        name: product.name as string,
+        salePrice: Number(product.sale_price),
+      })))
+    })
+  }, [])
+
+  const csvPlan = useMemo(
+    () => csvRows.length ? planProductCsvImport(csvRows, existing) : null,
+    [csvRows, existing],
+  )
 
   async function readFile(file?: File) {
     if (!file) return
@@ -5435,23 +6203,19 @@ function ImportModal({ close }: { close: () => void }) {
       return
     }
     setError('')
+    setResult('')
+    setFailedRows([])
     setFilename(file.name)
     try {
       if (/\.csv$/i.test(file.name)) {
-        const text = await file.text()
-        const { default: Papa } = await import('papaparse')
-        const parsed = Papa.parse<Record<string, unknown>>(text, {
-          header: true,
-          skipEmptyLines: true,
-          transformHeader: header => header.trim(),
-        })
-        if (parsed.errors.length > 0) {
-          setError(parsed.errors[0].message)
-          setRows([])
-          return
-        }
-        setRows(parsed.data)
+        const parsed = parseProductsCsv(await file.text())
+        setRows([])
+        setCsvRows(parsed.rows)
+        setCsvErrors(parsed.errors)
+        if (parsed.rows.length === 0 && parsed.errors.length) setError(parsed.errors[0].reason)
       } else {
+        setCsvRows([])
+        setCsvErrors([])
         const { readSheet } = await import('read-excel-file/browser')
         const matrix = await readSheet(file, 0)
         if (matrix.length === 0) {
@@ -5477,12 +6241,39 @@ function ImportModal({ close }: { close: () => void }) {
   }
 
   async function importRows() {
-    if (!supabase || rows.length === 0) return
+    if (!supabase) return
     setImporting(true)
     setError('')
     setResult('')
     setFailedRows([])
     try {
+      if (csvPlan) {
+        // Prévia confirmada: novos cadastram, existentes atualizam cadastro
+        // e fiscal — o preço de venda de quem já existe não se mexe.
+        const payload = [
+          ...csvPlan.created.map(row => productCsvRowToImportPayload(row, null)),
+          ...csvPlan.updated.map(({ row, existing: match }) =>
+            productCsvRowToImportPayload(row, match.id)),
+        ]
+        if (payload.length === 0) return
+        const { data, error: importError } = await supabase.rpc('import_products_spreadsheet', {
+          p_filename: filename,
+          p_rows: payload,
+        })
+        if (importError) {
+          setError(importError.message)
+          return
+        }
+        const summary = data as { created_rows?: number; updated_rows?: number; error_rows?: number; errors?: Array<{ row: number; reason: string }> } | null
+        if (!summary || typeof summary.created_rows !== 'number') {
+          setError('O servidor retornou um resultado de importação inválido.')
+          return
+        }
+        setFailedRows(summary.errors || [])
+        setResult(`${summary.created_rows} produto(s) novo(s), ${summary.updated_rows ?? 0} atualizado(s) sem mexer no preço de venda, ${summary.error_rows ?? 0} com erro. Perfil tributário importado aguarda confirmação do contador.`)
+        return
+      }
+      if (rows.length === 0) return
       const { data, error: importError } = await supabase.rpc('import_products', {
         p_filename: filename,
         p_rows: rows,
@@ -5506,8 +6297,9 @@ function ImportModal({ close }: { close: () => void }) {
   }
 
   function exportErrors() {
-    if (failedRows.length === 0) return
-    const csv = 'linha,motivo\n' + failedRows.map(item => `${item.row},"${item.reason.replaceAll('"','""')}"`).join('\n')
+    const all = [...csvErrors, ...failedRows]
+    if (all.length === 0) return
+    const csv = '\uFEFFlinha;motivo\r\n' + all.map(item => `${item.row};"${item.reason.replaceAll('"','""')}"`).join('\r\n')
     const url = URL.createObjectURL(new Blob([csv], { type:'text/csv;charset=utf-8' }))
     const link = document.createElement('a')
     link.href = url
@@ -5516,7 +6308,11 @@ function ImportModal({ close }: { close: () => void }) {
     URL.revokeObjectURL(url)
   }
 
-  return <div className="modal-backdrop" onClick={close}><div className="modal import-modal" onClick={event=>event.stopPropagation()}><button className="modal-close" onClick={close}><X size={18}/></button><div className="modal-icon"><CloudUpload size={34}/></div><h2>Importar Produtos</h2><p>Selecione um arquivo XLSX ou CSV com até 10 MB.</p><label className="file-picker"><input type="file" accept=".xlsx,.xls,.csv" onChange={event=>void readFile(event.target.files?.[0])}/><strong>{filename || 'Escolher arquivo'}</strong></label>{rows.length > 0 && <div className="import-preview">{rows.length} registro(s) encontrado(s)</div>}<button className="template-download" onClick={downloadTemplate}><Download size={14}/> Baixar modelo oficial</button>{error && <div className="auth-message">{error}</div>}{result && <div className="auth-message import-result">{result}</div>}{failedRows.length > 0 && <button className="template-download" onClick={exportErrors}><Download size={14}/> Baixar erros</button>}<button className="auth-submit" disabled={importing || rows.length === 0} onClick={()=>void importRows()}>{importing ? 'Importando...' : 'Importar produtos'}</button></div></div>
+  const canImport = csvPlan
+    ? csvPlan.created.length + csvPlan.updated.length > 0
+    : rows.length > 0
+
+  return <div className="modal-backdrop" onClick={close}><div className="modal import-modal" onClick={event=>event.stopPropagation()}><button className="modal-close" onClick={close}><X size={18}/></button><div className="modal-icon"><CloudUpload size={34}/></div><h2>Importar Produtos</h2><p>Selecione a planilha CSV de produtos (ou XLSX antigo) com até 10 MB. Nada é gravado antes da sua confirmação.</p><label className="file-picker"><input type="file" accept=".xlsx,.xls,.csv" onChange={event=>void readFile(event.target.files?.[0])}/><strong>{filename || 'Escolher arquivo'}</strong></label>{csvPlan && <div className="import-preview"><strong>Prévia da importação</strong><span>{csvPlan.created.length} produto(s) novo(s) serão cadastrados</span><span>{csvPlan.updated.length} produto(s) existentes serão atualizados — sem mexer no preço de venda</span>{csvPlan.duplicates.length > 0 && <span>{csvPlan.duplicates.length} linha(s) repetida(s) na planilha serão ignoradas</span>}{csvErrors.length > 0 && <span>{csvErrors.length} linha(s) com erro não entram</span>}<small>Perfil tributário importado entra aguardando confirmação do contador.</small></div>}{!csvPlan && rows.length > 0 && <div className="import-preview">{rows.length} registro(s) encontrado(s)</div>}{csvErrors.length > 0 && <div className="import-errors">{csvErrors.slice(0, 5).map(item => <span key={item.row}>Linha {item.row}: {item.reason}</span>)}</div>}<button className="template-download" onClick={downloadTemplate}><Download size={14}/> Baixar modelo CSV</button>{error && <div className="auth-message">{error}</div>}{result && <div className="auth-message import-result">{result}</div>}{(csvErrors.length > 0 || failedRows.length > 0) && <button className="template-download" onClick={exportErrors}><Download size={14}/> Baixar erros</button>}<button className="auth-submit" disabled={importing || !canImport} onClick={()=>void importRows()}>{importing ? 'Importando...' : csvPlan ? 'Confirmar importação' : 'Importar produtos'}</button></div></div>
 }
 
 function AuthScreen() {
