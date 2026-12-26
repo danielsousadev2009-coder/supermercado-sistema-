@@ -14,10 +14,10 @@ const {
 } = require('../src/fiscal.cjs')
 
 test('keeps A1 secrets local and rejects removal/replacement leaks at bridge boundaries', () => {
-  const mainSource = fs.readFileSync(
-    path.resolve(__dirname, '../src/main.cjs'),
-    'utf8',
-  )
+  const mainSource = [
+    '../src/main.cjs',
+    '../src/bridge-server.cjs',
+  ].map(file => fs.readFileSync(path.resolve(__dirname, file), 'utf8')).join('\n')
   const webSource = fs.readFileSync(
     path.resolve(__dirname, '../../web/src/App.tsx'),
     'utf8',
@@ -34,7 +34,7 @@ test('keeps A1 secrets local and rejects removal/replacement leaks at bridge bou
   assert.match(mainSource, /O certificado local não pôde ser descriptografado/)
   assert.match(mainSource, /Object\.hasOwn\(body, 'certificateBase64'\)/)
   assert.match(mainSource, /Object\.hasOwn\(body, 'password'\)/)
-  assert.match(mainSource, /await fs\.promises\.rm\(localNfeCertificatePath\(\), \{ force: true \}\)/)
+  assert.match(mainSource, /fs\.promises\.rm\(localNfeCertificatePath\(\), \{ force: true \}\)/)
   assert.match(webSource, /\/fiscal\/nfe\/certificate\/clear/)
   assert.match(webSource, /Remover certificado deste computador/)
 
@@ -96,9 +96,12 @@ test('keeps homologation activation owner-only and production blocked', () => {
   assert.match(migration, /nfe_enabled = false/)
   assert.match(migration, /nfe_nature_operation/)
   assert.doesNotMatch(migration, /set\s+environment\s*=\s*'producao'/i)
-  assert.match(webSource, /save_nfe_nature_operation/)
-  assert.match(webSource, /set_nfe_homologation_enabled/)
-  assert.match(webSource, /Habilitar somente homologação/)
+  // Interface sem NF-e modelo 55 (pedido do Daniel): a ativação de
+  // homologação da NF-e saiu da tela; a NFC-e continua com ativação própria.
+  assert.doesNotMatch(webSource, /set_nfe_homologation_enabled/)
+  assert.doesNotMatch(webSource, /Habilitar somente homologação/)
+  assert.doesNotMatch(webSource, /NF-e 55/)
+  assert.match(webSource, /set_nfce_emission_enabled/)
   assert.match(webSource, /Conexão e Banco de Dados/)
   assert.match(webSource, /não aplica migrations/i)
   assert.match(verification, /reserve_nfe_homologation_document/)
@@ -206,7 +209,7 @@ test('allows homologation DFe sync without CSC and normalizes its NSU cursor', (
   assert.equal(result.ultNSU, '000000000000012')
 })
 
-test('rejects production, unsupported UF, and malformed DFe cursors', () => {
+test('Fase 2: DF-e em produção exige confirmação; UF e cursor validados', () => {
   const base = {
     environment: 'homologacao',
     cnpj: validRequest.cnpj,
@@ -216,11 +219,16 @@ test('rejects production, unsupported UF, and malformed DFe cursors', () => {
     ultNSU: '000000000000012',
   }
   const production = validateNfeDistributionRequest({ ...base, environment: 'producao' })
-  const unsupportedUf = validateNfeDistributionRequest({ ...base, uf: 'PI' })
+  const productionConfirmed = validateNfeDistributionRequest({
+    ...base, environment: 'producao', productionConfirmed: true,
+  })
+  const invalidUf = validateNfeDistributionRequest({ ...base, uf: 'M' })
   const malformedNsu = validateNfeDistributionRequest({ ...base, ultNSU: '12x' })
 
   assert.equal(production.valid, false)
-  assert.equal(unsupportedUf.valid, false)
+  assert.match(production.error, /confirmação explícita/)
+  assert.equal(productionConfirmed.valid, true)
+  assert.equal(invalidUf.valid, false)
   assert.equal(malformedNsu.valid, false)
 })
 
@@ -370,7 +378,7 @@ test('rejects ICMS code from a different CRT instead of substituting it', () => 
   const result = buildNfeHomologationPayload(input)
 
   assert.equal(result.valid, false)
-  assert.ok(result.missing.includes('Produto de teste: ICMS.cst conforme CRT 3'))
+  assert.match(result.missing.join(','), /CRT 3 usa CST do ICMS.*CSOSN 102/)
 })
 
 test('calculates tax bases after allocating the sale discount', () => {

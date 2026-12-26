@@ -19,7 +19,7 @@ const allowedStatuses = new Set([
   'failed',
   'warning',
   'not_run',
-  'blocked',
+  'blocked', 'info',
 ])
 
 function safeText(value, maxLength) {
@@ -72,8 +72,8 @@ function sanitizeReport(report) {
     platform: safeText(report.platform, 24),
     platformVersion: safeText(report.platformVersion, 80),
     electronVersion: safeText(report.electronVersion, 24),
-    environment: 'homologacao',
-    productionEnabled: false,
+    environment: report.environment === 'producao' ? 'producao' : 'homologacao',
+    productionEnabled: report.environment === 'producao',
     nfeTransmitted: false,
     numberReserved: false,
     checks: report.checks.map(sanitizeCheck),
@@ -101,12 +101,28 @@ async function readDiagnosticHistory(userDataPath) {
   try {
     reports = JSON.parse(contents)
   } catch {
-    throw new Error('O histórico local de diagnósticos está corrompido.')
+    // Corrompido nao trava o diagnostico para sempre: quarentena do
+    // arquivo (renomeia com sufixo) e historico recomeca vazio.
+    await quarantineHistoryFile(filePath)
+    return []
   }
   if (!Array.isArray(reports) || reports.length > MAX_REPORTS) {
-    throw new Error('O formato do histórico local de diagnósticos é inválido.')
+    await quarantineHistoryFile(filePath)
+    return []
   }
-  return reports.map(sanitizeReport)
+  try {
+    return reports.map(sanitizeReport)
+  } catch {
+    await quarantineHistoryFile(filePath)
+    return []
+  }
+}
+
+async function quarantineHistoryFile(filePath) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  try {
+    await fs.rename(filePath, `${filePath}.corrompido-${stamp}`)
+  } catch { /* se nao der para renomear, o proximo save sobrescreve */ }
 }
 
 async function saveDiagnosticReport(userDataPath, report) {

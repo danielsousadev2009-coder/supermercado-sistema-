@@ -59,12 +59,15 @@ test('stores a bounded sanitized diagnostic history locally', async () => {
   })
 })
 
-test('fails explicitly when the local history file is malformed', async () => {
+test('historico corrompido vai para quarentena e recomeca vazio', async () => {
   await withTemporaryDirectory(async directory => {
     await fs.writeFile(path.join(directory, 'validation-diagnostics.json'), '{invalid')
-    await assert.rejects(
-      readDiagnosticHistory(directory),
-      /histórico local de diagnósticos está corrompido/,
-    )
+    assert.deepEqual(await readDiagnosticHistory(directory), [])
+    const files = await fs.readdir(directory)
+    assert.ok(files.some(name => name.includes('.corrompido-')),
+      `quarentena preservada: ${files.join(',')}`)
+    // E o proximo diagnostico salva normalmente.
+    await saveDiagnosticReport(directory, report('depois-da-quarentena'))
+    assert.equal((await readDiagnosticHistory(directory)).length, 1)
   })
 })

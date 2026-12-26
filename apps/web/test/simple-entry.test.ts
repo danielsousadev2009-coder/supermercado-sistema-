@@ -4,14 +4,14 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 const app = fs.readFileSync(
-  path.resolve(process.cwd(), 'apps/web/src/App.tsx'),
+  path.resolve(import.meta.dirname, '../src/App.tsx'),
   'utf8',
 )
 
 test('completed setup opens directly in PDV', () => {
   assert.match(
     app,
-    /localStorage\.getItem\('zenira-installation-guide-dismissed'\) === 'true' \? 'Vendas' : 'Implantação/,
+    /saved !== 'Implantação' \? saved : 'Vendas'/,
   )
 })
 

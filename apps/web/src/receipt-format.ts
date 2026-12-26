@@ -3,7 +3,9 @@ export function parseReceiptMoney(value: string): number | null {
   if (!normalized) return null
   const numeric = Number(normalized.includes(',')
     ? normalized.replace(/\./g, '').replace(',', '.')
-    : normalized)
+    : /^-?\d{1,3}(\.\d{3})+$/.test(normalized)
+      ? normalized.replace(/\./g, '')
+      : normalized)
   return Number.isFinite(numeric) ? numeric : null
 }
 

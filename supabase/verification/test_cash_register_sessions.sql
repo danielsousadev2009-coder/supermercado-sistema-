@@ -133,7 +133,7 @@ begin
   select id into v_receivable_id
   from public.accounts_receivable
   where sale_id = v_credit_sale_id and installment_number = 1;
-  perform public.pay_account_receivable(v_receivable_id, 5, 'cash', 'Cash-register smoke test');
+  perform public.pay_account_receivable(gen_random_uuid(), v_receivable_id, 5, 'cash', 'Cash-register smoke test');
 
   select * into v_summary from public.get_cash_register_summary();
   if v_summary.session_id <> v_session_id

@@ -29,7 +29,8 @@ test('calculates repeated-item subtotal, discount and capped total', () => {
 })
 
 test('calculates cash change with cents and never negative', () => {
-  assert.equal(calculateChange('50.005', 49.995), 0.01)
+  assert.equal(calculateChange('50,005', 49.995), 0.01)
+  assert.equal(calculateChange('50,00', 49.99), 0.01)
   assert.equal(calculateChange(20, 12.345), 7.65)
   assert.equal(calculateChange(10, 12), 0)
   assert.equal(calculateChange('invalid', 12), 0)

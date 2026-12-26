@@ -41,7 +41,7 @@ begin
   returning id into v_product_id;
   perform public.adjust_product_stock(v_product_id, 10, 'Estoque inicial do teste');
 
-  v_purchase_id := public.receive_purchase(
+  v_purchase_id := public.receive_purchase(gen_random_uuid(),
     v_supplier_id,
     jsonb_build_array(jsonb_build_object(
       'product_id', v_product_id,
@@ -74,8 +74,8 @@ begin
     raise exception 'Initial purchase payment was not recorded';
   end if;
 
-  perform public.pay_account_payable(v_payable_id, 10, 'cash', 'Partial payment test');
-  perform public.pay_account_payable(v_payable_id, 20, 'pix', 'Final payment test');
+  perform public.pay_account_payable(gen_random_uuid(), v_payable_id, 10, 'cash', 'Partial payment test');
+  perform public.pay_account_payable(gen_random_uuid(), v_payable_id, 20, 'pix', 'Final payment test');
   select paid_amount, status into v_paid, v_status
   from public.accounts_payable where id = v_payable_id;
   if v_paid <> 30 or v_status <> 'paid' then
@@ -86,7 +86,7 @@ begin
   end if;
 
   begin
-    perform public.receive_purchase(
+    perform public.receive_purchase(gen_random_uuid(),
       v_supplier_id,
       jsonb_build_array(jsonb_build_object(
         'product_id', v_product_id,
@@ -117,7 +117,7 @@ begin
   if v_operator_id is not null then
     perform set_config('request.jwt.claim.sub', v_operator_id::text, true);
     begin
-      perform public.pay_account_payable(v_payable_id, 1, 'cash', null);
+      perform public.pay_account_payable(gen_random_uuid(), v_payable_id, 1, 'cash', null);
     exception when others then
       if position('Somente proprietários e gerentes' in sqlerrm) = 0 then
         raise;

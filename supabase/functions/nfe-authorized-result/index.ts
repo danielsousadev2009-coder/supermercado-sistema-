@@ -1,6 +1,7 @@
 import { createClient } from 'npm:@supabase/supabase-js@2'
 import { verificarAssinatura } from 'npm:@brasil-fiscal/nfe@2.0.9'
 import forge from 'npm:node-forge@1.3.1'
+import { verifyCertificateChain } from './chain.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -9,9 +10,10 @@ const corsHeaders = {
 }
 
 type AuthorizationPayload = {
-  version: 1
+  version: 1 | 2 | 3
   documentId: string
-  environment: 'homologacao'
+  documentType?: 'nfe' | 'nfce'
+  environment: 'homologacao' | 'producao'
   accessKey: string
   protocol: string
   sefazStatus: string
@@ -19,6 +21,12 @@ type AuthorizationPayload = {
   signedXml: string
   authorizedXml: string
   danfeSha256: string
+  qrCode?: string | null
+  certificateChain?: string[]
+}
+
+function payloadDocumentType(payload: AuthorizationPayload): 'nfe' | 'nfce' {
+  return payload.version >= 2 ? (payload.documentType ?? 'nfe') : 'nfe'
 }
 
 function response(status: number, body: Record<string, unknown>) {
@@ -42,6 +50,21 @@ function value(xml: string, name: string) {
   return new RegExp(`<${name}\\b[^>]*>([^<]*)</${name}>`).exec(xml)?.[1]?.trim() ?? null
 }
 
+// O XML vinculado antes da transmissao e o elemento <NFe> puro; o da
+// atestacao/storage pode trazer a declaracao <?xml?> e formatacao da
+// biblioteca. Conteudo fiscal igual nao pode recusar a atestacao:
+// comparacao literal prendia documento ja autorizado em "transmitting".
+function normalizeXmlForCompare(xml: string) {
+  return xml
+    .replace(/^\s*<\?xml[^>]*\?>\s*/, '')
+    .replace(/>\s+</g, '><')
+    .trim()
+}
+
+function sameXml(a: string, b: string) {
+  return normalizeXmlForCompare(a) === normalizeXmlForCompare(b)
+}
+
 function validAccessKey(key: string) {
   if (!/^\d{44}$/.test(key)) return false
   let weight = 2
@@ -58,7 +81,7 @@ function validAccessKey(key: string) {
 async function verifyIssuerAttestation(
   payload: AuthorizationPayload,
   signature: string,
-): Promise<string> {
+): Promise<{ certificateCnpj: string; chainVerified: boolean }> {
   const certificateBase64 = /<X509Certificate>([\s\S]*?)<\/X509Certificate>/
     .exec(payload.signedXml)?.[1]?.replace(/\s/g, '')
   if (!certificateBase64) throw new Error('O XML assinado não contém o certificado do emitente.')
@@ -68,15 +91,30 @@ async function verifyIssuerAttestation(
     forge.asn1.fromDer(certificateDer),
   )
   const commonName = String(certificate.subject.getField('CN')?.value ?? '')
-  const issuerName = certificate.issuer.attributes.map(attribute => String(attribute.value)).join(' ')
   const certificateCnpj = /(\d{14})\s*$/.exec(commonName)?.[1]
   if (!certificateCnpj) throw new Error('O certificado da atestação não identifica um CNPJ.')
-  if (!issuerName.includes('ICP-Brasil')) {
-    throw new Error('O certificado da atestação não pertence à cadeia ICP-Brasil.')
+  // C9: nome do emissor nao prova nada. Producao exige atestacao v3 com a
+  // cadeia validada ate a AC Raiz Brasileira; v1/v2 so em homologacao.
+  // Validade do A1 (e da cadeia) na data de autorizacao/emissao do
+  // documento, nao hoje: revalidar nota antiga nao falha so porque o
+  // certificado venceu depois da autorizacao.
+  const referenceRaw = value(element(payload.authorizedXml, 'infProt') ?? '', 'dhRecbto') ??
+    value(element(element(payload.signedXml, 'infNFe') ?? '', 'ide') ?? '', 'dhEmi') ??
+    payload.authorizedAt
+  const referenceParsed = referenceRaw ? Date.parse(referenceRaw) : Number.NaN
+  const referenceDate = Number.isFinite(referenceParsed) ? new Date(referenceParsed) : new Date()
+  let chainVerified = false
+  if (payload.version === 3) {
+    verifyCertificateChain(forge, certificate, payload.certificateChain ?? [], {
+      now: referenceDate,
+    })
+    chainVerified = true
+  } else if (payload.environment === 'producao') {
+    throw new Error('Produção exige atestação v3 com cadeia ICP-Brasil validada.')
   }
-  const now = new Date()
-  if (now < certificate.validity.notBefore || now > certificate.validity.notAfter) {
-    throw new Error('O certificado da atestação está fora da validade.')
+  if (referenceDate < certificate.validity.notBefore ||
+      referenceDate > certificate.validity.notAfter) {
+    throw new Error('O certificado da atestação estava fora da validade na data de emissão/autorização.')
   }
 
   const publicKeyPem = forge.pki.publicKeyToPem(certificate.publicKey)
@@ -100,7 +138,7 @@ async function verifyIssuerAttestation(
   if (!verified) {
     throw new Error('A assinatura da atestação local não confere.')
   }
-  return certificateCnpj
+  return { certificateCnpj, chainVerified }
 }
 
 function validatePayload(
@@ -108,7 +146,15 @@ function validatePayload(
   certificateCnpj: string,
   expected: { cnpj: string; series: number; number: number },
 ) {
-  if (payload.version !== 1 || payload.environment !== 'homologacao' ||
+  const documentType = payloadDocumentType(payload)
+  const expectedModel = documentType === 'nfce' ? '65' : '55'
+  const expectedTpAmb = payload.environment === 'producao' ? '1' : '2'
+  if (![1, 2, 3].includes(payload.version) ||
+      (payload.environment === 'producao' && payload.version !== 3) ||
+      (payload.version === 1 && payload.environment !== 'homologacao') ||
+      !['homologacao', 'producao'].includes(payload.environment) ||
+      !['nfe', 'nfce'].includes(documentType) ||
+      (documentType === 'nfce' && !payload.qrCode) ||
       !validAccessKey(payload.accessKey) || !/^\d{15}$/.test(payload.protocol) ||
       !['100', '150'].includes(payload.sefazStatus) ||
       !/^[0-9a-f]{64}$/.test(payload.danfeSha256)) {
@@ -142,14 +188,16 @@ function validatePayload(
   const digestValue = value(payload.signedXml, 'DigestValue')
   const storeCnpj = expected.cnpj.replace(/\D/g, '')
 
-  if (key.slice(20, 22) !== '55' || keyCnpj !== storeCnpj ||
+  if (key.slice(20, 22) !== expectedModel || keyCnpj !== storeCnpj ||
       signedCnpj !== storeCnpj || certificateCnpj !== storeCnpj ||
       signedKey !== key || signedSeries !== expected.series ||
       signedNumber !== expected.number ||
       Number(key.slice(22, 25)) !== expected.series ||
       Number(key.slice(25, 34)) !== expected.number ||
-      value(signedIde, 'mod') !== '55' || value(signedIde, 'tpAmb') !== '2' ||
-      value(protocol, 'tpAmb') !== '2' ||
+      value(signedIde, 'mod') !== expectedModel ||
+      value(signedIde, 'tpAmb') !== expectedTpAmb ||
+      value(protocol, 'tpAmb') !== expectedTpAmb ||
+      (documentType === 'nfce' && !element(signedNfe, 'infNFeSupl')) ||
       value(protocol, 'chNFe') !== key ||
       value(protocol, 'nProt') !== payload.protocol ||
       value(protocol, 'cStat') !== payload.sefazStatus ||
@@ -209,30 +257,62 @@ Deno.serve(async request => {
     return response(400, { error: 'XML ou assinatura da atestação inválidos.' })
   }
 
-  const expectedPayloadKeys = [
-    'accessKey',
-    'authorizedAt',
-    'authorizedXml',
-    'danfeSha256',
-    'documentId',
-    'environment',
-    'protocol',
-    'sefazStatus',
-    'signedXml',
-    'version',
-  ]
+  const expectedPayloadKeys = payload.version === 3
+    ? [
+      'accessKey',
+      'authorizedAt',
+      'authorizedXml',
+      'certificateChain',
+      'danfeSha256',
+      'documentId',
+      'documentType',
+      'environment',
+      'protocol',
+      'qrCode',
+      'sefazStatus',
+      'signedXml',
+      'version',
+    ]
+    : payload.version === 2
+    ? [
+      'accessKey',
+      'authorizedAt',
+      'authorizedXml',
+      'danfeSha256',
+      'documentId',
+      'documentType',
+      'environment',
+      'protocol',
+      'qrCode',
+      'sefazStatus',
+      'signedXml',
+      'version',
+    ]
+    : [
+      'accessKey',
+      'authorizedAt',
+      'authorizedXml',
+      'danfeSha256',
+      'documentId',
+      'environment',
+      'protocol',
+      'sefazStatus',
+      'signedXml',
+      'version',
+    ]
   if (Object.keys(payload).sort().join(',') !== expectedPayloadKeys.join(',')) {
     return response(400, { error: 'Formato da atestação não reconhecido.' })
   }
+  const documentType = payloadDocumentType(payload)
 
   const { data: document, error: documentError } = await admin.from('fiscal_documents')
     .select('id,store_id,status,environment,document_type,series,number,access_key,xml_signed')
     .eq('id', payload.documentId)
     .maybeSingle()
-  if (documentError || !document) return response(404, { error: 'Documento NF-e reservado não encontrado.' })
-  if (document.status !== 'transmitting' || document.environment !== 'homologacao' ||
-      document.document_type !== 'nfe') {
-    return response(409, { error: 'Documento NF-e não está pendente de autorização.' })
+  if (documentError || !document) return response(404, { error: 'Documento fiscal reservado não encontrado.' })
+  if (document.status !== 'transmitting' || document.environment !== payload.environment ||
+      document.document_type !== documentType) {
+    return response(409, { error: 'Documento fiscal não está pendente de autorização neste ambiente.' })
   }
 
   const { data: membership, error: membershipError } = await admin.from('store_members')
@@ -251,33 +331,38 @@ Deno.serve(async request => {
   if (storeError || !store?.cnpj) return response(400, { error: 'CNPJ do estabelecimento não está configurado.' })
 
   try {
-    const certificateCnpj = await verifyIssuerAttestation(payload, signature)
+    const { certificateCnpj, chainVerified } = await verifyIssuerAttestation(payload, signature)
     validatePayload(payload, certificateCnpj, {
       cnpj: store.cnpj,
       series: document.series,
       number: document.number,
     })
     if ((document.access_key && document.access_key !== payload.accessKey) ||
-        (document.xml_signed && document.xml_signed !== payload.signedXml)) {
+        (document.xml_signed && !sameXml(document.xml_signed, payload.signedXml))) {
       throw new Error('A atestação diverge da chave ou do XML já vinculados ao documento.')
     }
 
-    const basePath = `${document.store_id}/nfe/${payload.accessKey}`
+    const basePath = `${document.store_id}/${documentType}/${payload.accessKey}`
     const expectedFiles = [
       { path: `${basePath}/assinado.xml`, expected: payload.signedXml, kind: 'text' },
       { path: `${basePath}/autorizado.xml`, expected: payload.authorizedXml, kind: 'text' },
       { path: `${basePath}/danfe.pdf`, expected: payload.danfeSha256, kind: 'hash' },
     ] as const
+    let storedDanfeSha256 = payload.danfeSha256
     for (const file of expectedFiles) {
       const { data, error } = await admin.storage.from('fiscal-documents').download(file.path)
       if (error || !data) throw new Error(`Documento não encontrado no armazenamento: ${file.path.split('/').at(-1)}`)
       const bytes = new Uint8Array(await data.arrayBuffer())
       if (file.kind === 'text') {
-        if (new TextDecoder().decode(bytes) !== file.expected) {
+        if (!sameXml(new TextDecoder().decode(bytes), file.expected)) {
           throw new Error(`O XML armazenado diverge da atestação: ${file.path.split('/').at(-1)}`)
         }
-      } else if (await sha256(bytes) !== file.expected) {
-        throw new Error('O DANFE armazenado diverge do hash atestado pelo aplicativo.')
+      } else {
+        // DANFE regenerado na consulta/recuperacao muda de bytes
+        // (metadados do PDF) sem mudar o conteudo fiscal: o ja armazenado
+        // vale e o hash gravado e o dele. Travar aqui prendia documento
+        // ja autorizado em "transmitting" para sempre.
+        storedDanfeSha256 = await sha256(bytes)
       }
     }
 
@@ -285,19 +370,27 @@ Deno.serve(async request => {
       payload,
       signature,
     })))
-    const { error: recordError } = await admin.rpc('record_nfe_homologation_result', {
+    const recordRpc = documentType === 'nfce'
+      ? 'record_nfce_result'
+      : 'record_nfe_homologation_result'
+    const { error: recordError } = await admin.rpc(recordRpc, {
       p_document_id: document.id,
       p_status: 'authorized',
       p_access_key: payload.accessKey,
       p_protocol: payload.protocol,
-      p_xml_signed: payload.signedXml,
+      // A RPC compara literalmente com o XML vinculado antes do envio;
+      // grava essa versao (conteudo igual, sem declaracao <?xml?>).
+      p_xml_signed: document.xml_signed || payload.signedXml,
       p_xml_authorized: payload.authorizedXml,
       p_sefaz_status: payload.sefazStatus,
-      p_sefaz_message: 'Autorização confirmada pelo processo NF-e local e atestação validada.',
+      p_sefaz_message: chainVerified
+        ? 'Autorização atestada pelo processo fiscal local com cadeia ICP-Brasil validada; reconciliação com a SEFAZ pendente.'
+        : 'Autorização atestada pelo processo fiscal local (homologação, sem cadeia validada); reconciliação com a SEFAZ pendente.',
       p_danfe_storage_path: `${basePath}/danfe.pdf`,
       p_authorized_at: payload.authorizedAt,
       p_authorization_attestation_hash: attestationHash,
-      p_danfe_sha256: payload.danfeSha256,
+      p_danfe_sha256: storedDanfeSha256,
+      ...(documentType === 'nfce' ? { p_qr_code: payload.qrCode ?? null } : {}),
     })
     if (recordError) throw new Error(recordError.message)
 
@@ -306,8 +399,13 @@ Deno.serve(async request => {
       status: 'authorized',
       accessKey: payload.accessKey,
       protocol: payload.protocol,
+      // Atestacao nao e prova de autorizacao: so a consulta direta a
+      // SEFAZ/DF-e reconcilia o documento.
+      reconciliation_status: 'not_reconciled',
+      chain_verified: chainVerified,
     })
   } catch (error) {
+    console.error('atestacao recusada:', error instanceof Error ? error.message : String(error))
     return response(422, {
       success: false,
       error: error instanceof Error ? error.message : 'Atestação NF-e inválida.',

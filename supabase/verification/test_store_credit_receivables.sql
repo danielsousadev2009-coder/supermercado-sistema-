@@ -114,8 +114,8 @@ begin
   select id into v_receivable_id
   from public.accounts_receivable
   where sale_id = v_sale_id and installment_number = 1;
-  perform public.pay_account_receivable(v_receivable_id, 4, 'cash', 'Partial receipt test');
-  perform public.pay_account_receivable(v_receivable_id, 6, 'pix', 'Settle first installment');
+  perform public.pay_account_receivable(gen_random_uuid(), v_receivable_id, 4, 'cash', 'Partial receipt test');
+  perform public.pay_account_receivable(gen_random_uuid(), v_receivable_id, 6, 'pix', 'Settle first installment');
   select paid_amount, status into v_paid, v_status
   from public.accounts_receivable where id = v_receivable_id;
   if v_paid <> 10 or v_status <> 'paid' then

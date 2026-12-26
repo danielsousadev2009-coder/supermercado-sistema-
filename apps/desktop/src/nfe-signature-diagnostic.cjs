@@ -110,6 +110,8 @@ async function verifyNfeSignatureDiagnostic({
   expectedSha256,
   expectedCnpj,
   expectedEnvironment = 'homologacao',
+  expectedModel = '55',
+  expectedUfCode = '21',
   expectedSeries,
   expectedNumber,
   expectedCertificateSha256,
@@ -196,21 +198,25 @@ async function verifyNfeSignatureDiagnostic({
   const certificateDer = Buffer.from(embeddedCertificate, 'base64')
   const certificateSha256 = certificateDer.length ? sha256(certificateDer) : ''
 
+  const expectedTpAmb = expectedEnvironment === 'producao' ? '1'
+    : expectedEnvironment === 'homologacao' ? '2' : null
   if (
-    expectedEnvironment !== 'homologacao' ||
+    !expectedTpAmb ||
+    !['55', '65'].includes(String(expectedModel)) ||
+    !/^\d{2}$/.test(String(expectedUfCode || '')) ||
     !isCnpjValid(cnpj) ||
     !/^\d{44}$/.test(accessKey) ||
     !validNfeAccessKeyCheckDigit(accessKey) ||
-    accessKey.slice(0, 2) !== '21' ||
+    accessKey.slice(0, 2) !== String(expectedUfCode) ||
     !issueMonth ||
     accessKey.slice(2, 6) !== `${issueMonth[1].slice(-2)}${issueMonth[2]}` ||
     accessKey.slice(6, 20) !== cnpj ||
-    accessKey.slice(20, 22) !== '55' ||
+    accessKey.slice(20, 22) !== String(expectedModel) ||
     keySeries !== series ||
     keyNumber !== number ||
-    xmlValue(identificationXml || '', 'tpAmb') !== '2' ||
-    xmlValue(identificationXml || '', 'mod') !== '55' ||
-    xmlValue(identificationXml || '', 'cUF') !== '21' ||
+    xmlValue(identificationXml || '', 'tpAmb') !== expectedTpAmb ||
+    xmlValue(identificationXml || '', 'mod') !== String(expectedModel) ||
+    xmlValue(identificationXml || '', 'cUF') !== String(expectedUfCode) ||
     xmlValue(identificationXml || '', 'tpEmis') !== accessKey.slice(34, 35) ||
     xmlValue(identificationXml || '', 'cNF') !== accessKey.slice(35, 43) ||
     xmlValue(identificationXml || '', 'cDV') !== accessKey.slice(43) ||
@@ -225,13 +231,13 @@ async function verifyNfeSignatureDiagnostic({
     return failVerification(
       steps,
       'Chave de acesso, emitente e ambiente',
-      'Chave, CNPJ do emitente, certificado ou ambiente de homologação não correspondem.',
+      'Chave, CNPJ do emitente, certificado, modelo ou ambiente não correspondem.',
     )
   }
   steps.push({
     stage: 'Chave de acesso, emitente e ambiente',
     status: 'passed',
-    message: 'Modelo 55, UF, CNPJ, número local, chave e ambiente de homologação conferem.',
+    message: `Modelo ${expectedModel}, UF, CNPJ, número, chave e ambiente ${expectedEnvironment} conferem.`, 
   })
   steps.push({
     stage: 'Integridade do XML',
@@ -243,7 +249,8 @@ async function verifyNfeSignatureDiagnostic({
     valid: true,
     accessKey,
     cnpj,
-    environment: 'homologacao',
+    environment: expectedEnvironment,
+    model: String(expectedModel),
     series,
     number,
     sha256: fileSha256,

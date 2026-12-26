@@ -246,3 +246,26 @@ impressão física; use o botão de teste e confira a saída na impressora.
 - A primeira NF-e 55 depende de certificado válido, credenciamento, tributação confirmada e
   autorização expressa para um teste de homologação. Nenhuma autorização foi simulada.
 - O executavel atual nao possui certificado de assinatura de codigo.
+
+## Gerar o instalador no Linux (sem Wine) e conferir a integridade
+
+`npm run desktop:build` ja roda `apps/desktop/scripts/prepare-nsis-build.cjs`
+antes do electron-builder. Esse passo e obrigatorio fora do Windows: sem ele,
+o electron-builder tentaria usar o Wine para escrever o desinstalador, e o
+extrator nativo alternativo monta o desinstalador sem o CRC final do NSIS
+(foi a causa do "Installer integrity check has failed" ate a 1.0.9). O script
+aplica o ajuste de forma idempotente em `node_modules/app-builder-lib` e
+falha alto se a versao do electron-builder mudar o padrao esperado.
+
+Depois de gerar, confira a integridade sem precisar do Windows:
+
+```bash
+node apps/desktop/scripts/verify-installer.cjs apps/desktop/dist/SuperMarket-<versao>-Setup.exe
+# desinstalador embutido: extraia com 7-Zip e confira o arquivo extraido
+7z e apps/desktop/dist/SuperMarket-<versao>-Setup.exe '$R0/Uninstall SuperMarket.exe'
+node apps/desktop/scripts/verify-installer.cjs 'Uninstall SuperMarket.exe'
+```
+
+Os dois precisam responder `OK ... CRC NSIS valido`. A atualizacao por cima
+de versoes <= 1.0.9 (desinstalador quebrado) e tratada por
+`apps/desktop/resources/installer.nsh`; ver `docs/INSTALACAO-LOJA.md`.
